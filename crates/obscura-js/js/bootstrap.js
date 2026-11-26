@@ -7834,6 +7834,38 @@ _markNative(HTMLImageElement.prototype.decode);
 
 // Report only capabilities backed by a real decoder. Poster rendering is an
 // image operation and does not make any audio/video container playable.
+// MediaError: the engine decodes no media, so every load ends in
+// MEDIA_ERR_SRC_NOT_SUPPORTED, as in a browser that lacks the codec.
+class MediaError {
+  constructor(code, message = "") { this._code = code; this._message = message; }
+  get code() { return this._code; }
+  get message() { return this._message; }
+}
+MediaError.MEDIA_ERR_ABORTED = 1;
+MediaError.MEDIA_ERR_NETWORK = 2;
+MediaError.MEDIA_ERR_DECODE = 3;
+MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+globalThis.MediaError = MediaError;
+const _mediaState = new WeakMap();
+// Run the resource selection algorithm's failure path: with no decoder, a
+// source can never load, so report it the way a browser reports an
+// unsupported format (error event, error.code 4, NETWORK_NO_SOURCE) instead of
+// staying silent, which leaves pages waiting for loadedmetadata forever.
+function _mediaSelectResource(el) {
+  const state = _mediaState.get(el) || {};
+  const token = (state.token || 0) + 1;
+  _mediaState.set(el, { token, error: null, network: 0 });
+  const hasSource = !!el.getAttribute("src") || !!el.querySelector?.("source[src]");
+  if (!hasSource) return;
+  _mediaState.get(el).network = 2;
+  setTimeout(() => {
+    const current = _mediaState.get(el);
+    if (!current || current.token !== token) return;
+    current.error = new MediaError(MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED, "MEDIA_ELEMENT_ERROR: Format error");
+    current.network = 3;
+    el.dispatchEvent(new Event("error"));
+  }, 0);
+}
 class HTMLMediaElement extends Element {
   static NETWORK_EMPTY = 0;
   static NETWORK_IDLE = 1;
@@ -7845,7 +7877,7 @@ class HTMLMediaElement extends Element {
   static HAVE_FUTURE_DATA = 3;
   static HAVE_ENOUGH_DATA = 4;
   canPlayType(_type) { return ''; }
-  load() {}
+  load() { _mediaSelectResource(this); }
   play() {
     return Promise.reject(new DOMException(
       "The element has no supported sources.",
@@ -7864,9 +7896,9 @@ class HTMLMediaElement extends Element {
   get HAVE_ENOUGH_DATA() { return HTMLMediaElement.HAVE_ENOUGH_DATA; }
   get paused() { return true; }
   get ended() { return false; }
-  get networkState() { return HTMLMediaElement.NETWORK_EMPTY; }
+  get networkState() { return _mediaState.get(this)?.network ?? HTMLMediaElement.NETWORK_EMPTY; }
   get readyState() { return HTMLMediaElement.HAVE_NOTHING; }
-  get error() { return null; }
+  get error() { return _mediaState.get(this)?.error ?? null; }
   get seeking() { return false; }
   get currentTime() { return 0; }
   set currentTime(v) {}
@@ -7881,7 +7913,7 @@ class HTMLMediaElement extends Element {
     try { return new URL(raw, this.baseURI || globalThis.location?.href || "about:blank").href; }
     catch (_error) { return raw; }
   }
-  set src(v) { this.setAttribute('src', v); }
+  set src(v) { this.setAttribute('src', v); _mediaSelectResource(this); }
   get currentSrc() { return ""; }
   get textTracks() {
     return TextTrackList.from(
