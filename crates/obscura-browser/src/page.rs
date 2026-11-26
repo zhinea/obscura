@@ -281,6 +281,11 @@ pub struct Page {
     screen_size_override: Option<(f32, f32)>,
     screen_metrics_emulated: bool,
     locale_override: Option<String>,
+    /// Identity imposed over CDP. Page-owned, so it survives navigation.
+    identity: crate::identity::IdentityOverride,
+    /// The context's User-Agent and Accept-Language as they were before the
+    /// first CDP user-agent override, restored when an override omits them.
+    wire_identity_baseline: Option<(String, String)>,
     /// Metrics captured when CDP device emulation is first enabled. Chromium
     /// keeps this baseline across subsequent override calls and restores it
     /// only when the override is cleared.
@@ -1145,6 +1150,8 @@ impl Page {
             screen_size_override: None,
             screen_metrics_emulated: false,
             locale_override: None,
+            identity: Default::default(),
+            wire_identity_baseline: None,
             device_metrics_baseline: None,
             reduced_motion: false,
             dark_color_scheme: false,
@@ -1734,6 +1741,111 @@ impl Page {
         }
     }
 
+    /// The User-Agent and platform triple this page has without a CDP override.
+    fn base_identity(&self) -> (Option<String>, String, String, String) {
+        #[cfg(feature = "stealth")]
+        if self.stealth_client.is_some() {
+            return (
+                Some(self.context.user_agent_override.clone()
+                    .unwrap_or_else(|| obscura_net::STEALTH_USER_AGENT.to_string())),
+                obscura_net::STEALTH_NAVIGATOR_PLATFORM.to_string(),
+                obscura_net::STEALTH_UA_PLATFORM.to_string(),
+                obscura_net::STEALTH_UA_PLATFORM_VERSION.to_string(),
+            );
+        }
+        (
+            self.http_client.user_agent.try_read().ok().map(|ua| ua.clone()),
+            self.context.platform.clone(),
+            self.context.ua_platform.clone(),
+            self.context.ua_platform_version.clone(),
+        )
+    }
+
+    /// Give `rt` the identity page JavaScript reads: the page's own, with the
+    /// CDP overrides on top. Runs for every new document and on every change.
+    fn apply_identity(&self, rt: &mut ObscuraJsRuntime) {
+        let (base_ua, platform, ua_platform, ua_platform_version) = self.base_identity();
+        let identity = &self.identity;
+        if let Some(ua) = identity.user_agent.user_agent.as_ref().or(base_ua.as_ref()) {
+            rt.set_user_agent(ua);
+        }
+        let (platform, ua_platform, ua_platform_version) = identity
+            .user_agent
+            .platform((&platform, &ua_platform, &ua_platform_version));
+        rt.set_platform(&platform, &ua_platform, &ua_platform_version);
+        rt.set_user_agent_metadata(identity.user_agent.metadata.as_ref());
+        rt.set_languages(identity.user_agent.languages().as_deref());
+        rt.set_hardware_overrides(identity.hardware_concurrency, identity.device_memory);
+        rt.set_timezone(identity.timezone.as_deref());
+    }
+
+    fn apply_identity_to_live_runtime(&mut self) {
+        if let Some(mut js) = self.js.take() {
+            self.apply_identity(&mut js);
+            self.js = Some(js);
+        }
+    }
+
+    /// `Network.setUserAgentOverride`: replaces the whole user-agent override.
+    /// Reaches the request headers of both transports and the navigator.
+    pub async fn set_user_agent_override(&mut self, identity: crate::identity::UserAgentOverride) {
+        if self.wire_identity_baseline.is_none() {
+            self.wire_identity_baseline = Some((
+                self.http_client.user_agent.read().await.clone(),
+                self.http_client.accept_language.read().await.clone(),
+            ));
+        }
+        let (base_ua, base_language) = self.wire_identity_baseline.clone().unwrap_or_default();
+        let accept_language = identity.accept_language_header();
+        let client_hints = identity.client_hints();
+        self.http_client
+            .set_user_agent(identity.user_agent.as_deref().unwrap_or(&base_ua))
+            .await;
+        self.http_client
+            .set_accept_language(accept_language.as_deref().unwrap_or(&base_language))
+            .await;
+        self.http_client.set_client_hints(client_hints.clone()).await;
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = &self.stealth_client {
+            stealth
+                .set_identity(obscura_net::StealthIdentity {
+                    user_agent: identity.user_agent.clone(),
+                    accept_language,
+                    client_hints,
+                })
+                .await;
+        }
+        self.identity.user_agent = identity;
+        self.apply_identity_to_live_runtime();
+    }
+
+    /// `Emulation.setTimezoneOverride`. `None` restores the process zone.
+    pub fn set_timezone_override(&mut self, timezone: Option<String>) -> Result<(), String> {
+        let timezone = timezone.filter(|timezone| !timezone.is_empty());
+        if let Some(timezone) = &timezone {
+            let known = crate::identity::timezone_id_is_well_formed(timezone)
+                && self.js.as_mut().is_none_or(|js| js.is_valid_timezone(timezone));
+            if !known {
+                return Err("Invalid timezone id".to_string());
+            }
+        }
+        self.identity.timezone = timezone;
+        self.apply_identity_to_live_runtime();
+        Ok(())
+    }
+
+    /// `Emulation.setHardwareConcurrencyOverride`. `None` clears it.
+    pub fn set_hardware_concurrency_override(&mut self, concurrency: Option<u32>) {
+        self.identity.hardware_concurrency = concurrency;
+        self.apply_identity_to_live_runtime();
+    }
+
+    /// `navigator.deviceMemory` in GiB. `None` clears the override.
+    pub fn set_device_memory_override(&mut self, device_memory: Option<f64>) {
+        self.identity.device_memory = device_memory;
+        self.apply_identity_to_live_runtime();
+    }
+
     /// Apply CDP device metrics relative to the metrics that were active when
     /// emulation was first enabled. A zero protocol dimension/scale is passed
     /// as `None` and therefore restores that axis from the retained baseline.
@@ -2029,33 +2141,8 @@ impl Page {
         #[cfg(feature = "stealth")]
         if self.stealth_client.is_some() {
             rt.set_stealth(true);
-            rt.set_user_agent(self.context.user_agent_override.as_deref().unwrap_or(obscura_net::STEALTH_USER_AGENT));
-            rt.set_platform(
-                obscura_net::STEALTH_NAVIGATOR_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM,
-                obscura_net::STEALTH_UA_PLATFORM_VERSION,
-            );
-        } else {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
         }
-        #[cfg(not(feature = "stealth"))]
-        {
-            if let Ok(ua) = self.http_client.user_agent.try_read() {
-                rt.set_user_agent(&ua);
-            }
-            rt.set_platform(
-                &self.context.platform,
-                &self.context.ua_platform,
-                &self.context.ua_platform_version,
-            );
-        }
+        self.apply_identity(&mut rt);
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);
         }

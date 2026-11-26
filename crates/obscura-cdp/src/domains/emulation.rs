@@ -58,6 +58,88 @@ fn default_background_color(params: &Value) -> Result<Option<[u8; 4]>, String> {
     ]))
 }
 
+fn optional_string<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("{name} must be a string")),
+    }
+}
+
+/// `deviceMemory` in GiB. Absent leaves the override alone; `0` or `null`
+/// clears it.
+fn device_memory(params: &Value) -> Result<Option<Option<f64>>, String> {
+    match params.get("deviceMemory") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(value) => {
+            let memory = value
+                .as_f64()
+                .filter(|memory| memory.is_finite() && *memory >= 0.0)
+                .ok_or("deviceMemory must be a non-negative number")?;
+            Ok(Some((memory > 0.0).then_some(memory)))
+        }
+    }
+}
+
+/// `Network.setUserAgentOverride` and `Emulation.setUserAgentOverride`. Each
+/// call replaces the previous override; an empty `userAgent` and an omitted
+/// `acceptLanguage`, `platform` or `userAgentMetadata` restore the default.
+pub(crate) async fn set_user_agent_override(
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
+    let user_agent = optional_string(params, "userAgent")?
+        .ok_or("setUserAgentOverride requires userAgent")?;
+    let metadata = match params.get("userAgentMetadata") {
+        None | Some(Value::Null) => None,
+        Some(metadata) if metadata.is_object() => Some(metadata.clone()),
+        Some(_) => return Err("userAgentMetadata must be an object".to_string()),
+    };
+    let identity = obscura_browser::identity::UserAgentOverride {
+        user_agent: (!user_agent.is_empty()).then(|| user_agent.to_string()),
+        accept_language: optional_string(params, "acceptLanguage")?
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        platform: optional_string(params, "platform")?
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        metadata,
+    };
+    let device_memory = device_memory(params)?;
+    let page = ctx
+        .get_session_page_mut(session_id)
+        .ok_or("No page for session")?;
+    page.set_user_agent_override(identity).await;
+    if let Some(device_memory) = device_memory {
+        page.set_device_memory_override(device_memory);
+    }
+    Ok(json!({}))
+}
+
+/// The `Obscura` domain: identity surfaces CDP has no method for.
+pub async fn handle_obscura(
+    method: &str,
+    params: &Value,
+    ctx: &mut CdpContext,
+    session_id: &Option<String>,
+) -> Result<Value, String> {
+    match method {
+        "setDeviceMemoryOverride" => {
+            let device_memory = device_memory(params)?
+                .ok_or("Obscura.setDeviceMemoryOverride requires deviceMemory")?;
+            ctx.get_session_page_mut(session_id)
+                .ok_or("No page for session")?
+                .set_device_memory_override(device_memory);
+            Ok(json!({}))
+        }
+        _ => Err(format!("Unknown method: Obscura.{method}")),
+    }
+}
+
 pub async fn handle(
     method: &str,
     params: &Value,
@@ -153,28 +235,29 @@ pub async fn handle(
             page.set_default_background_color_override(color);
             Ok(json!({}))
         }
-        "setUserAgentOverride" => {
-            let user_agent = params
-                .get("userAgent")
-                .and_then(Value::as_str)
-                .ok_or("Emulation.setUserAgentOverride requires userAgent")?;
-            let accept_language = params.get("acceptLanguage").and_then(Value::as_str);
-            let http_client = ctx
-                .get_session_page(session_id)
+        "setUserAgentOverride" => set_user_agent_override(params, ctx, session_id).await,
+        "setTimezoneOverride" => {
+            let timezone = optional_string(params, "timezoneId")?
+                .ok_or("Emulation.setTimezoneOverride requires timezoneId")?;
+            ctx.get_session_page_mut(session_id)
                 .ok_or("No page for session")?
-                .http_client
-                .clone();
-            if !user_agent.is_empty() {
-                http_client.set_user_agent(user_agent).await;
-                if let Some(js) = ctx
-                    .get_session_page_mut(session_id)
-                    .and_then(|page| page.js.as_mut())
-                {
-                    js.set_user_agent(user_agent);
-                }
-            }
-            if let Some(accept_language) = accept_language {
-                http_client.set_accept_language(accept_language).await;
+                .set_timezone_override(Some(timezone.to_string()))?;
+            Ok(json!({}))
+        }
+        "setHardwareConcurrencyOverride" => {
+            let concurrency = params
+                .get("hardwareConcurrency")
+                .and_then(Value::as_u64)
+                .filter(|value| *value <= 1024)
+                .ok_or("Emulation.setHardwareConcurrencyOverride requires a non-negative integer hardwareConcurrency")?;
+            let device_memory = device_memory(params)?;
+            let page = ctx
+                .get_session_page_mut(session_id)
+                .ok_or("No page for session")?;
+            // Zero clears the override, as it does for the device metrics.
+            page.set_hardware_concurrency_override((concurrency > 0).then_some(concurrency as u32));
+            if let Some(device_memory) = device_memory {
+                page.set_device_memory_override(device_memory);
             }
             Ok(json!({}))
         }
@@ -311,7 +394,7 @@ mod tests {
             ctx.get_session_page_mut(&session_id)
                 .unwrap()
                 .evaluate("[navigator.language, navigator.languages]"),
-            json!(["de-DE", ["de-DE", "de"]])
+            json!(["de-DE", ["de-DE"]])
         );
 
         crate::domains::page::handle(
@@ -326,7 +409,7 @@ mod tests {
             ctx.get_session_page_mut(&session_id)
                 .unwrap()
                 .evaluate("[navigator.language, navigator.languages]"),
-            json!(["de-DE", ["de-DE", "de"]])
+            json!(["de-DE", ["de-DE"]])
         );
     }
 
@@ -612,5 +695,218 @@ mod tests {
                 "must reject {params}"
             );
         }
+    }
+
+    const CHROME_147_MAC: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+    fn identity_session(name: &str) -> (CdpContext, Option<String>) {
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        let session_id = Some(name.to_string());
+        ctx.sessions.insert(session_id.clone().unwrap(), page_id);
+        (ctx, session_id)
+    }
+
+    #[tokio::test]
+    async fn user_agent_override_sets_one_identity_on_the_wire_and_in_the_page() {
+        let (mut ctx, session_id) = identity_session("identity-session");
+        crate::domains::network::handle(
+            "setUserAgentOverride",
+            &json!({
+                "userAgent": CHROME_147_MAC,
+                "acceptLanguage": "id-ID,id,en-US,en",
+                "platform": "MacIntel",
+                "userAgentMetadata": {
+                    "brands": [
+                        {"brand": "Google Chrome", "version": "147"},
+                        {"brand": "Not.A/Brand", "version": "8"},
+                        {"brand": "Chromium", "version": "147"}
+                    ],
+                    "fullVersionList": [
+                        {"brand": "Google Chrome", "version": "147.0.7727.56"},
+                        {"brand": "Not.A/Brand", "version": "8.0.0.0"},
+                        {"brand": "Chromium", "version": "147.0.7727.56"}
+                    ],
+                    "platform": "macOS",
+                    "platformVersion": "15.5.0",
+                    "architecture": "arm",
+                    "bitness": "64",
+                    "model": "",
+                    "mobile": false,
+                    "wow64": false
+                },
+                "deviceMemory": 16
+            }),
+            &mut ctx,
+            &session_id,
+        )
+        .await
+        .expect("user agent override");
+        handle(
+            "setHardwareConcurrencyOverride",
+            &json!({"hardwareConcurrency": 10}),
+            &mut ctx,
+            &session_id,
+        )
+        .await
+        .expect("hardware concurrency override");
+
+        let http_client = ctx.get_session_page(&session_id).unwrap().http_client.clone();
+        assert_eq!(http_client.user_agent.read().await.as_str(), CHROME_147_MAC);
+        assert_eq!(
+            http_client.accept_language.read().await.as_str(),
+            "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"
+        );
+        let hints = http_client.client_hints.read().await.clone().expect("client hints");
+        assert_eq!(
+            hints.sec_ch_ua,
+            r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#
+        );
+        assert_eq!((hints.mobile, hints.platform.as_str()), (false, "macOS"));
+
+        let surfaces = "return [navigator.userAgent, navigator.platform, navigator.language,\
+            navigator.languages.join(), String(navigator.hardwareConcurrency), String(navigator.deviceMemory),\
+            navigator.userAgentData.platform, navigator.userAgentData.mobile,\
+            navigator.userAgentData.brands.map(b => b.brand + '/' + b.version).join()];";
+        let expected = json!([
+            CHROME_147_MAC, "MacIntel", "id-ID", "id-ID,id,en-US,en", "10", "16", "macOS", false,
+            "Google Chrome/147,Not.A/Brand/8,Chromium/147"
+        ]);
+        let high_entropy = "void navigator.userAgentData.getHighEntropyValues(['fullVersionList'])\
+            .then(v => { globalThis.hev = [v.architecture, v.bitness, v.model, v.platformVersion,\
+            v.uaFullVersion, v.fullVersionList.map(b => b.version).join()]; })";
+        for _ in 0..2 {
+            let page = ctx.get_session_page_mut(&session_id).unwrap();
+            assert_eq!(page.evaluate(surfaces), expected);
+            page.evaluate(high_entropy);
+            page.settle(50).await;
+            assert_eq!(
+                page.evaluate("return globalThis.hev;"),
+                json!(["arm", "64", "", "15.5.0", "147.0.7727.56", "147.0.7727.56,8.0.0.0,147.0.7727.56"])
+            );
+            page.navigate("data:text/html,<p>identity</p>").await.unwrap();
+        }
+
+        // An override without the optional members withdraws them.
+        handle("setUserAgentOverride", &json!({"userAgent": ""}), &mut ctx, &session_id)
+            .await
+            .expect("clear override");
+        handle("setHardwareConcurrencyOverride", &json!({"hardwareConcurrency": 0, "deviceMemory": 0}), &mut ctx, &session_id)
+            .await
+            .expect("clear hardware");
+        assert_eq!(http_client.accept_language.read().await.as_str(), "en-US,en;q=0.9");
+        assert_eq!(*http_client.client_hints.read().await, None);
+        assert_ne!(http_client.user_agent.read().await.as_str(), CHROME_147_MAC);
+        let page = ctx.get_session_page_mut(&session_id).unwrap();
+        assert_eq!(
+            page.evaluate("return [navigator.userAgent.includes('Chrome/147'), navigator.language, navigator.languages.join(), navigator.userAgentData.brands.length];"),
+            json!([false, "en-US", "en-US,en", 3])
+        );
+    }
+
+    #[tokio::test]
+    async fn user_agent_alone_keeps_platform_and_client_hints_consistent() {
+        let (mut ctx, session_id) = identity_session("ua-only-session");
+        handle("setUserAgentOverride", &json!({"userAgent": CHROME_147_MAC}), &mut ctx, &session_id)
+            .await
+            .expect("user agent override");
+        let page = ctx.get_session_page_mut(&session_id).unwrap();
+        assert_eq!(
+            page.evaluate("return [navigator.platform, navigator.userAgentData.platform,\
+                navigator.userAgentData.brands.some(b => b.brand === 'Google Chrome' && b.version === '147')];"),
+            json!(["MacIntel", "macOS", true])
+        );
+        for invalid in [
+            json!({}),
+            json!({"userAgent": 5}),
+            json!({"userAgent": "x", "userAgentMetadata": "brands"}),
+            json!({"userAgent": "x", "deviceMemory": -1}),
+        ] {
+            assert!(
+                handle("setUserAgentOverride", &invalid, &mut ctx, &session_id).await.is_err(),
+                "must reject {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn timezone_override_moves_date_and_intl_and_survives_navigation() {
+        let (mut ctx, session_id) = identity_session("timezone-session");
+        let probe = "return [Intl.DateTimeFormat().resolvedOptions().timeZone,\
+            new Date(Date.UTC(2026, 0, 15, 12)).getTimezoneOffset(),\
+            new Date(Date.UTC(2026, 6, 15, 12)).getTimezoneOffset(),\
+            new Date(Date.UTC(2026, 0, 15, 12)).getHours(),\
+            new Date(2026, 0, 15, 12).getTime() - Date.UTC(2026, 0, 15, 12),\
+            String(new Date(Date.UTC(2026, 6, 15, 12))),\
+            new Date(Date.UTC(2026, 0, 15, 23)).toLocaleDateString('en-US'),\
+            Date.name, Date.length, new Date() instanceof Date, typeof Date()];";
+        let native = ctx.get_session_page_mut(&session_id).unwrap().evaluate(probe);
+
+        handle("setTimezoneOverride", &json!({"timezoneId": "America/New_York"}), &mut ctx, &session_id)
+            .await
+            .expect("timezone override");
+        let new_york = json!([
+            "America/New_York", 300, 240, 7, 5 * 3_600_000,
+            "Wed Jul 15 2026 08:00:00 GMT-0400 (Eastern Daylight Time)",
+            "1/15/2026", "Date", 7, true, "string"
+        ]);
+        for _ in 0..2 {
+            let page = ctx.get_session_page_mut(&session_id).unwrap();
+            assert_eq!(page.evaluate(probe), new_york);
+            page.navigate("data:text/html,<p>timezone</p>").await.unwrap();
+        }
+
+        handle("setTimezoneOverride", &json!({"timezoneId": "Asia/Jakarta"}), &mut ctx, &session_id)
+            .await
+            .expect("second timezone");
+        assert_eq!(
+            ctx.get_session_page_mut(&session_id).unwrap().evaluate(probe),
+            json!([
+                "Asia/Jakarta", -420, -420, 19, -7 * 3_600_000,
+                "Wed Jul 15 2026 19:00:00 GMT+0700 (Western Indonesia Time)",
+                "1/16/2026", "Date", 7, true, "string"
+            ])
+        );
+
+        for invalid in [json!({}), json!({"timezoneId": "Mars/Olympus_Mons"}), json!({"timezoneId": "x'; y"})] {
+            assert!(
+                handle("setTimezoneOverride", &invalid, &mut ctx, &session_id).await.is_err(),
+                "must reject {invalid}"
+            );
+        }
+        handle("setTimezoneOverride", &json!({"timezoneId": ""}), &mut ctx, &session_id)
+            .await
+            .expect("clear timezone");
+        assert_eq!(ctx.get_session_page_mut(&session_id).unwrap().evaluate(probe), native);
+    }
+
+    #[tokio::test]
+    async fn locale_override_sets_the_intl_default_locale() {
+        let (mut ctx, session_id) = identity_session("intl-locale-session");
+        handle("setLocaleOverride", &json!({"locale": "de-DE"}), &mut ctx, &session_id)
+            .await
+            .expect("locale override");
+        assert_eq!(
+            ctx.get_session_page_mut(&session_id).unwrap().evaluate(
+                "return [Intl.DateTimeFormat().resolvedOptions().locale,\
+                    Intl.NumberFormat().resolvedOptions().locale, (1234.5).toLocaleString(),\
+                    new Intl.NumberFormat('en-US').format(1234.5)];"
+            ),
+            json!(["de-DE", "de-DE", "1.234,5", "1,234.5"])
+        );
+    }
+
+    #[tokio::test]
+    async fn device_memory_has_an_obscura_method() {
+        let (mut ctx, session_id) = identity_session("memory-session");
+        handle_obscura("setDeviceMemoryOverride", &json!({"deviceMemory": 32}), &mut ctx, &session_id)
+            .await
+            .expect("device memory override");
+        let page = ctx.get_session_page_mut(&session_id).unwrap();
+        assert_eq!(page.evaluate("return String(navigator.deviceMemory);"), json!("32"));
+        page.navigate("data:text/html,<p>memory</p>").await.unwrap();
+        assert_eq!(page.evaluate("return String(navigator.deviceMemory);"), json!("32"));
+        assert!(handle_obscura("setDeviceMemoryOverride", &json!({}), &mut ctx, &session_id).await.is_err());
+        assert!(handle_obscura("unknown", &json!({}), &mut ctx, &session_id).await.is_err());
     }
 }

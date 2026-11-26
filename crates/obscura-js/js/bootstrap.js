@@ -39,6 +39,10 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_hasPendingLoadDelayingScripts', '__obscura_hasPendingParserBlockingScripts',
     '__obscura_nextPendingTimeoutDelay',
     '__obscura_hw', '__obscura_mem',
+    // CDP identity emulation (Emulation.set*Override, Network.setUserAgentOverride)
+    '__obscura_language', '__obscura_languages', '__obscura_ua_metadata', '__obscura_tz',
+    '__obscura_hw_override', '__obscura_mem_override',
+    '__obscura_sync_intl', '__obscura_valid_timezone',
     '__documentReadyState__', '__currentUrl',
     // internal helpers (var-declared throughout the file)
     '__processDynScriptQueue', '_decodeDataScriptUrl', '_markNative', '_fpRand', '_fpNoise',
@@ -8542,6 +8546,38 @@ function _uaBrands() {
   return [ordered[p[0]], ordered[p[1]], ordered[p[2]]];
 }
 
+// Network.setUserAgentOverride's userAgentMetadata, when a client supplied one.
+// Overrides arrive as JSON text so that a frame realm, which is handed the
+// parent's values, builds objects of its own realm from them.
+var _identityJsonCache = {};
+function _identityJson(name) {
+  var raw = globalThis[name];
+  if (typeof raw !== 'string' || !raw) return null;
+  var hit = _identityJsonCache[name];
+  if (hit && hit.raw === raw) return hit.value;
+  var value = null;
+  try { value = JSON.parse(raw); } catch (_error) {}
+  _identityJsonCache[name] = { raw: raw, value: value };
+  return value;
+}
+function _uaMeta() {
+  var m = _identityJson('__obscura_ua_metadata');
+  return m && typeof m === 'object' ? m : null;
+}
+function _uaMetaBrands(key) {
+  var m = _uaMeta();
+  if (!m || !Array.isArray(m[key])) return null;
+  return m[key].map(function(b) { return {brand: String(b && b.brand), version: String(b && b.version)}; });
+}
+// Network.setUserAgentOverride's acceptLanguage, as the navigator.languages list.
+function _navLanguages() {
+  var list = _identityJson('__obscura_languages');
+  if (Array.isArray(list) && list.length) return list.map(String);
+  var language = globalThis.__obscura_language || "en-US";
+  var base = language.split('-')[0];
+  return base !== language ? [language, base] : [language];
+}
+
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
 // hop below, not as own props here: own accessors are a bot tell.
 globalThis.navigator = {
@@ -8552,23 +8588,35 @@ globalThis.navigator = {
   connection: new NetworkInformation(),
   pdfViewerEnabled: true,
   userAgentData: {
-    mobile: false,
-    get brands() { return _uaBrands(); },
+    get mobile() { var m = _uaMeta(); return m ? !!m.mobile : false; },
+    get brands() { return _uaMetaBrands('brands') || _uaBrands(); },
     get platform() { return globalThis.__obscura_ua_platform || "Windows"; },
     getHighEntropyValues(hints) {
-      var brands = _uaBrands();
-      return Promise.resolve({
-        architecture: "x86",
-        bitness: "64",
+      var m = _uaMeta() || {};
+      var brands = _uaMetaBrands('brands') || _uaBrands();
+      var fullVersionList = _uaMetaBrands('fullVersionList') ||
+        brands.map(function(b) { return {brand: b.brand, version: b.version.indexOf('.') < 0 ? b.version + ".0.0.0" : b.version}; });
+      var uaFullVersion = typeof m.fullVersion === 'string' && m.fullVersion ? m.fullVersion : '';
+      if (!uaFullVersion && _uaMeta()) {
+        for (var i = 0; i < fullVersionList.length; i++) {
+          if (/Chrome|Chromium|Edge|Opera|Brave/.test(fullVersionList[i].brand)) uaFullVersion = fullVersionList[i].version;
+          if (fullVersionList[i].brand === 'Google Chrome') break;
+        }
+      }
+      var values = {
+        architecture: typeof m.architecture === 'string' ? m.architecture : "x86",
+        bitness: typeof m.bitness === 'string' ? m.bitness : "64",
         brands: brands,
-        fullVersionList: brands.map(function(b) { return {brand: b.brand, version: b.version + ".0.0.0"}; }),
-        mobile: false,
-        model: "",
+        fullVersionList: fullVersionList,
+        mobile: !!m.mobile,
+        model: typeof m.model === 'string' ? m.model : "",
         platform: globalThis.__obscura_ua_platform || "Windows",
         platformVersion: globalThis.__obscura_ua_platform_version || "15.0.0",
-        uaFullVersion: _chromeMajor() + ".0.0.0",
-        wow64: false,
-      });
+        uaFullVersion: uaFullVersion || _chromeMajor() + ".0.0.0",
+        wow64: !!m.wow64,
+      };
+      if (Array.isArray(m.formFactors)) values.formFactors = m.formFactors.map(String);
+      return Promise.resolve(values);
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
@@ -8664,12 +8712,8 @@ globalThis.navigator = {
   defGetter('platform', function() {
     return globalThis.__obscura_platform || "Win32";
   });
-  defGetter('language', function() { return globalThis.__obscura_language || "en-US"; });
-  defGetter('languages', function() {
-    const language = globalThis.__obscura_language || "en-US";
-    const base = language.split('-')[0];
-    return base !== language ? [language, base] : [language];
-  });
+  defGetter('language', function() { return _navLanguages()[0]; });
+  defGetter('languages', function() { return _navLanguages(); });
 
   // Cache plugins/mimeTypes so navigator.plugins === navigator.plugins.
   var _plugins = new PluginArray([
@@ -8687,8 +8731,12 @@ globalThis.navigator = {
   defGetter('mimeTypes', function() { return _mimeTypes; });
 
   // Values set per-page by __obscura_init (avoids own data props on navigator).
-  defGetter('hardwareConcurrency', function() { return globalThis.__obscura_hw || 8; });
-  defGetter('deviceMemory', function() { return globalThis.__obscura_mem || 8; });
+  defGetter('hardwareConcurrency', function() {
+    return globalThis.__obscura_hw_override || globalThis.__obscura_hw || 8;
+  });
+  defGetter('deviceMemory', function() {
+    return globalThis.__obscura_mem_override || globalThis.__obscura_mem || 8;
+  });
 
   _navProto.share = _markNative(function share(data) {
     return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
@@ -8730,6 +8778,386 @@ globalThis.Notification = class Notification {
   static permission = "default";
   static requestPermission() { return Promise.resolve(Notification.permission); }
   constructor() {}
+};
+
+// ---------------------------------------------------------------------------
+// Timezone and locale emulation (Emulation.setTimezoneOverride /
+// Emulation.setLocaleOverride).
+//
+// V8 reads one process-wide zone and locale from ICU, so a per-page override
+// is applied here instead: Date's local-time surface and the Intl defaults are
+// wrapped, and every wrapper falls through to the native behaviour while no
+// override is set. The wrappers are installed only once an override exists, so
+// a page without emulation keeps the untouched built-ins.
+// ---------------------------------------------------------------------------
+const _NativeDate = Date;
+const _NativeDTF = Intl.DateTimeFormat;
+const _dtfFormatToParts = Intl.DateTimeFormat.prototype.formatToParts;
+const _dateGetTime = Date.prototype.getTime;
+const _dateSetTime = Date.prototype.setTime;
+const _dateNativeOffset = Date.prototype.getTimezoneOffset;
+const _dateNativeNow = Date.now;
+const _MAX_TIME = 8.64e15;
+const _MS_DAY = 86400000;
+
+function _tzId() {
+  const tz = globalThis.__obscura_tz;
+  return typeof tz === 'string' && tz ? tz : null;
+}
+function _intlLocale() {
+  const locale = globalThis.__obscura_language;
+  return typeof locale === 'string' && locale ? locale : undefined;
+}
+
+const _tzFieldFormats = new Map();
+const _tzOffsetCache = new Map();
+// Offset of `tz` from UTC at instant `t`, in milliseconds, east positive.
+function _tzOffsetMs(tz, t) {
+  t = Math.max(-_MAX_TIME, Math.min(_MAX_TIME, t));
+  // Zone transitions fall on quarter-hour UTC boundaries.
+  const key = tz + '|' + Math.floor(t / 900000);
+  const cached = _tzOffsetCache.get(key);
+  if (cached !== undefined) return cached;
+  let format = _tzFieldFormats.get(tz);
+  if (!format) {
+    format = new _NativeDTF('en-US', {
+      timeZone: tz, hourCycle: 'h23', era: 'short', year: 'numeric', month: 'numeric',
+      day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+    });
+    _tzFieldFormats.set(tz, format);
+  }
+  const parts = _dtfFormatToParts.call(format, t);
+  let year = 1970, month = 1, day = 1, hour = 0, minute = 0, second = 0, bc = false;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.type === 'year') year = +part.value;
+    else if (part.type === 'month') month = +part.value;
+    else if (part.type === 'day') day = +part.value;
+    else if (part.type === 'hour') hour = +part.value;
+    else if (part.type === 'minute') minute = +part.value;
+    else if (part.type === 'second') second = +part.value;
+    else if (part.type === 'era') bc = part.value === 'BC';
+  }
+  if (bc) year = 1 - year;
+  const wall = new _NativeDate(0);
+  wall.setUTCFullYear(year, month - 1, day);
+  wall.setUTCHours(hour, minute, second, 0);
+  const offset = _dateGetTime.call(wall) - (t - ((t % 1000) + 1000) % 1000);
+  if (_tzOffsetCache.size > 512) _tzOffsetCache.clear();
+  _tzOffsetCache.set(key, offset);
+  return offset;
+}
+// Instant for a wall-clock time in `tz`. A repeated time resolves to its first
+// occurrence and a skipped time uses the offset before the transition, as
+// ECMA-262 LocalTime/UTC requires.
+function _tzWallToUtc(tz, wall) {
+  if (!(Math.abs(wall) <= _MAX_TIME + _MS_DAY)) return NaN;
+  const before = _tzOffsetMs(tz, wall - _MS_DAY);
+  const after = _tzOffsetMs(tz, wall + _MS_DAY);
+  const first = wall - before;
+  if (before === after) return first;
+  const second = wall - after;
+  const firstValid = _tzOffsetMs(tz, first) === before;
+  const secondValid = _tzOffsetMs(tz, second) === after;
+  if (firstValid && secondValid) return Math.min(first, second);
+  if (secondValid && !firstValid) return second;
+  return first;
+}
+// A Date whose UTC fields are the wall-clock fields of `t` in `tz`.
+function _tzWallDate(tz, t) {
+  return new _NativeDate(t + _tzOffsetMs(tz, t));
+}
+
+const _TZ_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const _TZ_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function _tzPad(value, width) {
+  let text = String(Math.abs(value));
+  while (text.length < width) text = '0' + text;
+  return text;
+}
+function _tzDatePart(wall) {
+  const year = wall.getUTCFullYear();
+  return _TZ_DAYS[wall.getUTCDay()] + ' ' + _TZ_MONTHS[wall.getUTCMonth()] + ' ' +
+    _tzPad(wall.getUTCDate(), 2) + ' ' + (year < 0 ? '-' : '') + _tzPad(year, 4);
+}
+const _tzNames = new Map();
+// V8 labels a time with the zone's present-day standard or daylight name, and
+// decides which by the rules of a present-day year when the instant lies
+// outside 1970-2037. Reproduce that so historic dates read as they do natively.
+function _tzLongName(tz, t) {
+  const year = new _NativeDate(_dateNativeNow()).getUTCFullYear();
+  const wall = _tzWallDate(tz, t);
+  let probe = t, probeYear = wall.getUTCFullYear();
+  if (t < 0 || probeYear > 2037) {
+    probeYear = year;
+    probe = _NativeDate.UTC(year, wall.getUTCMonth(), wall.getUTCDate(), wall.getUTCHours());
+  }
+  const winter = _NativeDate.UTC(probeYear, 0, 1), summer = _NativeDate.UTC(probeYear, 6, 1);
+  const daylight = _tzOffsetMs(tz, probe) > Math.min(_tzOffsetMs(tz, winter), _tzOffsetMs(tz, summer));
+  const locale = _intlLocale() || 'en-US';
+  const key = tz + '|' + locale + '|' + daylight + '|' + year;
+  let name = _tzNames.get(key);
+  if (name !== undefined) return name;
+  const january = _NativeDate.UTC(year, 0, 1), july = _NativeDate.UTC(year, 6, 1);
+  const januaryIsStandard = _tzOffsetMs(tz, january) <= _tzOffsetMs(tz, july);
+  const sample = daylight === januaryIsStandard ? july : january;
+  let format;
+  try { format = new _NativeDTF(locale, { timeZone: tz, timeZoneName: 'long' }); }
+  catch (_error) { format = new _NativeDTF('en-US', { timeZone: tz, timeZoneName: 'long' }); }
+  name = tz;
+  const parts = _dtfFormatToParts.call(format, sample);
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].type === 'timeZoneName') name = parts[i].value;
+  }
+  if (_tzNames.size > 64) _tzNames.clear();
+  _tzNames.set(key, name);
+  return name;
+}
+function _tzTimePart(tz, t, wall) {
+  const offset = Math.trunc(_tzOffsetMs(tz, t) / 60000);
+  const magnitude = Math.abs(offset);
+  return _tzPad(wall.getUTCHours(), 2) + ':' + _tzPad(wall.getUTCMinutes(), 2) + ':' +
+    _tzPad(wall.getUTCSeconds(), 2) + ' GMT' + (offset < 0 ? '-' : '+') +
+    _tzPad(Math.floor(magnitude / 60), 2) + _tzPad(magnitude % 60, 2) + ' (' + _tzLongName(tz, t) + ')';
+}
+
+// Whether Date.parse resolved `text` without consulting the local zone: an
+// ISO date-only form, or any form that names a zone or an offset.
+function _tzStringIsAbsolute(text) {
+  if (/^\s*[+-]?\d{4,6}(-\d{2}(-\d{2})?)?\s*$/.test(text)) return true;
+  if (/\d\s*Z\s*$/i.test(text)) return true;
+  if (/(\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?|GMT|UTC?)\s*[+-]\d{1,2}(:?\d{2})?/i.test(text)) return true;
+  return /(^|[^A-Za-z])(GMT|UTC|UT|EST|EDT|CST|CDT|MST|MDT|PST|PDT)([^A-Za-z]|$)/i.test(text);
+}
+function _tzParse(tz, text) {
+  const t = _NativeDate.parse(text);
+  if (t !== t || _tzStringIsAbsolute(text)) return t;
+  // The native parse read the fields in the process zone. Read them as UTC to
+  // get the wall-clock time, then place that in the emulated zone.
+  let wall = _NativeDate.parse(/^\s*[+-]?\d{4,6}-\d{2}-\d{2}T/i.test(text) ? text.trim() + 'Z' : text + ' UTC');
+  if (wall !== wall) wall = t - _dateNativeOffset.call(new _NativeDate(t)) * 60000;
+  return _tzWallToUtc(tz, wall);
+}
+function _tzToPrimitive(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  const exotic = value[Symbol.toPrimitive];
+  if (exotic !== undefined && exotic !== null) {
+    const result = exotic.call(value, 'default');
+    if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+      throw new TypeError('Cannot convert object to primitive value');
+    }
+    return result;
+  }
+  const order = ['valueOf', 'toString'];
+  for (let i = 0; i < order.length; i++) {
+    const method = value[order[i]];
+    if (typeof method === 'function') {
+      const result = method.call(value);
+      if (result === null || (typeof result !== 'object' && typeof result !== 'function')) return result;
+    }
+  }
+  throw new TypeError('Cannot convert object to primitive value');
+}
+// Merge the emulated zone into Intl.DateTimeFormat-style options.
+function _tzOptions(tz, options) {
+  if (options === undefined) return { timeZone: tz };
+  if (options === null) return options;
+  const source = Object(options);
+  if (source.timeZone !== undefined) return options;
+  const merged = Object.create(source);
+  merged.timeZone = tz;
+  return merged;
+}
+// A native-looking method: not a constructor, with the built-in name/length.
+function _tzMethod(name, length, impl) {
+  const method = ({ method(...args) { return impl(this, args); } }).method;
+  Object.defineProperty(method, 'name', { value: name, configurable: true });
+  Object.defineProperty(method, 'length', { value: length, configurable: true });
+  return _markNative(method);
+}
+function _tzDefine(target, name, value) {
+  Object.defineProperty(target, name, { value, writable: true, enumerable: false, configurable: true });
+}
+
+var _intlShimInstalled = false;
+function _installIntlShim() {
+  if (_intlShimInstalled) return;
+  _intlShimInstalled = true;
+  const proto = _NativeDate.prototype;
+
+  const fields = {
+    getFullYear: 'getUTCFullYear', getMonth: 'getUTCMonth', getDate: 'getUTCDate',
+    getDay: 'getUTCDay', getHours: 'getUTCHours', getMinutes: 'getUTCMinutes',
+    getSeconds: 'getUTCSeconds', getMilliseconds: 'getUTCMilliseconds',
+  };
+  for (const name of Object.keys(fields)) {
+    const native = proto[name];
+    const utc = proto[fields[name]];
+    _tzDefine(proto, name, _tzMethod(name, 0, function(self) {
+      const tz = _tzId();
+      if (!tz) return native.call(self);
+      const t = _dateGetTime.call(self);
+      return t !== t ? NaN : utc.call(_tzWallDate(tz, t));
+    }));
+  }
+  const nativeGetYear = proto.getYear;
+  _tzDefine(proto, 'getYear', _tzMethod('getYear', 0, function(self) {
+    const tz = _tzId();
+    if (!tz) return nativeGetYear.call(self);
+    const t = _dateGetTime.call(self);
+    return t !== t ? NaN : _tzWallDate(tz, t).getUTCFullYear() - 1900;
+  }));
+  _tzDefine(proto, 'getTimezoneOffset', _tzMethod('getTimezoneOffset', 0, function(self) {
+    const tz = _tzId();
+    if (!tz) return _dateNativeOffset.call(self);
+    const t = _dateGetTime.call(self);
+    return t !== t ? NaN : 0 - Math.trunc(_tzOffsetMs(tz, t) / 60000);
+  }));
+
+  const setters = {
+    setFullYear: ['setUTCFullYear', 3], setMonth: ['setUTCMonth', 2], setDate: ['setUTCDate', 1],
+    setHours: ['setUTCHours', 4], setMinutes: ['setUTCMinutes', 3],
+    setSeconds: ['setUTCSeconds', 2], setMilliseconds: ['setUTCMilliseconds', 1],
+  };
+  for (const name of Object.keys(setters)) {
+    const native = proto[name];
+    const utc = proto[setters[name][0]];
+    _tzDefine(proto, name, _tzMethod(name, setters[name][1], function(self, args) {
+      const tz = _tzId();
+      if (!tz) return Reflect.apply(native, self, args);
+      const t = _dateGetTime.call(self);
+      // Only setFullYear revives an invalid date (from +0 local time).
+      if (t !== t && name !== 'setFullYear') return Reflect.apply(native, self, args);
+      const wall = t !== t ? new _NativeDate(0) : _tzWallDate(tz, t);
+      const shifted = Reflect.apply(utc, wall, args);
+      return _dateSetTime.call(self, shifted !== shifted ? NaN : _tzWallToUtc(tz, shifted));
+    }));
+  }
+  const nativeSetYear = proto.setYear;
+  _tzDefine(proto, 'setYear', _tzMethod('setYear', 1, function(self, args) {
+    const tz = _tzId();
+    if (!tz) return Reflect.apply(nativeSetYear, self, args);
+    const t = _dateGetTime.call(self);
+    let year = +args[0];
+    if (year !== year) return _dateSetTime.call(self, NaN);
+    year = Math.trunc(year);
+    if (year >= 0 && year <= 99) year += 1900;
+    const wall = t !== t ? new _NativeDate(0) : _tzWallDate(tz, t);
+    const shifted = wall.setUTCFullYear(year);
+    return _dateSetTime.call(self, shifted !== shifted ? NaN : _tzWallToUtc(tz, shifted));
+  }));
+
+  const strings = {
+    toString(tz, t, wall) { return _tzDatePart(wall) + ' ' + _tzTimePart(tz, t, wall); },
+    toDateString(tz, t, wall) { return _tzDatePart(wall); },
+    toTimeString(tz, t, wall) { return _tzTimePart(tz, t, wall); },
+  };
+  for (const name of Object.keys(strings)) {
+    const native = proto[name];
+    _tzDefine(proto, name, _tzMethod(name, 0, function(self) {
+      const tz = _tzId();
+      if (!tz) return native.call(self);
+      const t = _dateGetTime.call(self);
+      return t !== t ? 'Invalid Date' : strings[name](tz, t, _tzWallDate(tz, t));
+    }));
+  }
+  for (const name of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+    const native = proto[name];
+    _tzDefine(proto, name, _tzMethod(name, 0, function(self, args) {
+      const tz = _tzId();
+      let locales = args[0], options = args[1];
+      if (locales === undefined) locales = _intlLocale();
+      if (tz) options = _tzOptions(tz, options);
+      return native.call(self, locales, options);
+    }));
+  }
+
+  const nativeNow = _dateNativeNow;
+  const DateShim = function Date(year, month, date, hours, minutes, seconds, ms) {
+    const tz = _tzId();
+    if (!new.target) return tz ? proto.toString.call(new _NativeDate(nativeNow())) : _NativeDate();
+    const count = arguments.length;
+    if (!tz || count === 0) return Reflect.construct(_NativeDate, arguments, new.target);
+    let time;
+    if (count === 1) {
+      let value = arguments[0];
+      let isDate = false;
+      if (value !== null && typeof value === 'object') {
+        try { time = _dateGetTime.call(value); isDate = true; } catch (_error) {}
+      }
+      if (!isDate) {
+        value = _tzToPrimitive(value);
+        time = typeof value === 'string' ? _tzParse(tz, value) : value;
+      }
+    } else {
+      time = _tzWallToUtc(tz, Reflect.apply(_NativeDate.UTC, undefined, arguments));
+    }
+    return Reflect.construct(_NativeDate, [time], new.target);
+  };
+  Object.defineProperty(DateShim, 'prototype', { value: proto, writable: false, enumerable: false, configurable: false });
+  _tzDefine(DateShim, 'now', nativeNow);
+  _tzDefine(DateShim, 'UTC', _NativeDate.UTC);
+  _tzDefine(DateShim, 'parse', _tzMethod('parse', 1, function(_self, args) {
+    const tz = _tzId();
+    if (!tz) return _NativeDate.parse(args[0]);
+    return _tzParse(tz, String(args[0]));
+  }));
+  _markNative(DateShim);
+  _tzDefine(proto, 'constructor', DateShim);
+  _tzDefine(globalThis, 'Date', DateShim);
+
+  // Intl constructors: default locale from the locale override, and the
+  // default zone of Intl.DateTimeFormat from the timezone override.
+  for (const name of ['DateTimeFormat', 'NumberFormat', 'Collator', 'PluralRules',
+                      'RelativeTimeFormat', 'ListFormat', 'Segmenter']) {
+    const Native = Intl[name];
+    if (typeof Native !== 'function') continue;
+    const withZone = name === 'DateTimeFormat';
+    const Shim = ({ [name]: function() {
+      let locales = arguments[0], options = arguments[1];
+      if (locales === undefined) locales = _intlLocale();
+      const tz = withZone ? _tzId() : null;
+      if (tz) options = _tzOptions(tz, options);
+      if (!new.target) return Native(locales, options);
+      return Reflect.construct(Native, [locales, options], new.target);
+    } })[name];
+    Object.defineProperty(Shim, 'prototype', { value: Native.prototype, writable: false, enumerable: false, configurable: false });
+    _tzDefine(Shim, 'supportedLocalesOf', Native.supportedLocalesOf);
+    _markNative(Shim);
+    _tzDefine(Native.prototype, 'constructor', Shim);
+    _tzDefine(Intl, name, Shim);
+  }
+  const nativeNumberToLocale = Number.prototype.toLocaleString;
+  _tzDefine(Number.prototype, 'toLocaleString', _tzMethod('toLocaleString', 0, function(self, args) {
+    return nativeNumberToLocale.call(self, args[0] === undefined ? _intlLocale() : args[0], args[1]);
+  }));
+
+  // Temporal.Now reads the same process zone.
+  const now = typeof Temporal === 'object' && Temporal !== null ? Temporal.Now : null;
+  if (now && typeof now === 'object') {
+    for (const name of ['timeZoneId', 'zonedDateTimeISO', 'plainDateTimeISO', 'plainDateISO', 'plainTimeISO']) {
+      const native = now[name];
+      if (typeof native !== 'function') continue;
+      _tzDefine(now, name, _tzMethod(name, 0, function(self, args) {
+        const tz = _tzId();
+        if (!tz) return Reflect.apply(native, self, args);
+        if (name === 'timeZoneId') return new _NativeDTF('en-US', { timeZone: tz }).resolvedOptions().timeZone;
+        return native.call(self, args[0] === undefined ? tz : args[0]);
+      }));
+    }
+  }
+}
+globalThis.__obscura_valid_timezone = function(tz) {
+  try { new _NativeDTF('en-US', { timeZone: String(tz) }); return true; }
+  catch (_error) { return false; }
+};
+// Called whenever the timezone or locale override changes, and on page init.
+globalThis.__obscura_sync_intl = function() {
+  const tz = globalThis.__obscura_tz;
+  if (tz !== undefined && tz !== null && !globalThis.__obscura_valid_timezone(tz)) {
+    globalThis.__obscura_tz = undefined;
+  }
+  if (_tzId() || _intlLocale()) _installIntlShim();
 };
 
 globalThis.WebGLRenderingContext = class WebGLRenderingContext {};
@@ -16774,6 +17202,8 @@ function _ensureInitialFrameRealm(element, srcdoc) {
     delete child.__bootstrap;
     for (const name of ['__obscura_ua', '__obscura_platform', '__obscura_ua_platform',
                        '__obscura_ua_platform_version', '__obscura_stealth',
+                       '__obscura_language', '__obscura_languages', '__obscura_ua_metadata',
+                       '__obscura_tz', '__obscura_hw_override', '__obscura_mem_override',
                        '__obscura_geo_lat', '__obscura_geo_lon']) {
       if (globalThis[name] !== undefined) child[name] = globalThis[name];
     }
@@ -20027,6 +20457,8 @@ globalThis.__obscura_init = (function(skipFrames) {
   globalThis.__obscura_hw = hwValues[Math.floor(_fpRand(400) * hwValues.length)];
   var memValues = globalThis.__obscura_stealth ? [4, 8] : [0.25, 0.5, 1, 2, 4, 8];
   globalThis.__obscura_mem = memValues[Math.floor(_fpRand(401) * memValues.length)];
+  // Emulated timezone/locale must be in place before the document's scripts run.
+  globalThis.__obscura_sync_intl();
 
   const timing = {};
   for (const name of Object.keys(JSON.parse(_dom('performance_timing')))) {

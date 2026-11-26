@@ -887,6 +887,9 @@ pub struct ObscuraHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     pub accept_language: RwLock<String>,
+    /// Client hints set by a CDP user-agent override. `None` derives them from
+    /// the User-Agent string.
+    pub client_hints: RwLock<Option<ClientHints>>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub interceptor: RwLock<Option<Box<dyn RequestInterceptor + Send + Sync>>>,
     pub timeout: Duration,
@@ -1137,10 +1140,72 @@ fn chrome_client_hints(ua: &str) -> (String, String) {
         "\"Windows\""
     } else if ua.contains("Macintosh") {
         "\"macOS\""
+    } else if ua.contains("Android") {
+        "\"Android\""
+    } else if ua.contains("CrOS") {
+        "\"Chrome OS\""
     } else {
         "\"Linux\""
     };
     (sec_ch_ua, platform.to_string())
+}
+
+/// The low-entropy client hints a browser sends with every request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientHints {
+    /// Serialized `sec-ch-ua` brand list, e.g. `"Chromium";v="147", ...`.
+    pub sec_ch_ua: String,
+    pub mobile: bool,
+    /// Platform name without quotes, e.g. `Windows`.
+    pub platform: String,
+}
+
+impl ClientHints {
+    /// The hints Chrome itself derives from `ua`.
+    pub fn for_user_agent(ua: &str) -> Self {
+        let (sec_ch_ua, platform) = chrome_client_hints(ua);
+        Self {
+            sec_ch_ua,
+            mobile: ua.contains(" Mobile"),
+            platform: platform.trim_matches('"').to_string(),
+        }
+    }
+
+    /// Hints for an explicit brand list (`userAgentMetadata.brands`).
+    pub fn from_brands<'a>(
+        brands: impl IntoIterator<Item = (&'a str, &'a str)>,
+        mobile: bool,
+        platform: &str,
+    ) -> Self {
+        let sec_ch_ua = brands
+            .into_iter()
+            .map(|(brand, version)| {
+                format!("\"{}\";v=\"{}\"", sf_string(brand), sf_string(version))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self { sec_ch_ua, mobile, platform: platform.to_string() }
+    }
+
+    pub fn mobile_header(&self) -> &'static str {
+        if self.mobile { "?1" } else { "?0" }
+    }
+
+    pub fn platform_header(&self) -> String {
+        format!("\"{}\"", sf_string(&self.platform))
+    }
+}
+
+/// Escape a value for a structured-field string and drop what one cannot carry.
+fn sf_string(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars().filter(|ch| (' '..='~').contains(ch)) {
+        if matches!(ch, '"' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 impl ObscuraHttpClient {
@@ -1169,6 +1234,7 @@ impl ObscuraHttpClient {
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".to_string(),
             ),
             accept_language: RwLock::new("en-US,en;q=0.9".to_string()),
+            client_hints: RwLock::new(None),
             extra_headers: RwLock::new(HashMap::new()),
             interceptor: RwLock::new(None),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -1613,7 +1679,9 @@ impl ObscuraHttpClient {
             }
 
             let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(&ua);
+            let hints = self.client_hints.read().await.clone()
+                .unwrap_or_else(|| ClientHints::for_user_agent(&ua));
+            let (sec_ch_ua, sec_ch_ua_platform) = (hints.sec_ch_ua.clone(), hints.platform_header());
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
@@ -1623,7 +1691,7 @@ impl ObscuraHttpClient {
                 HeaderValue::from_str(&sec_ch_ua)
                     .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
             );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
+            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static(hints.mobile_header()));
             headers.insert(
                 HeaderName::from_static("sec-ch-ua-platform"),
                 HeaderValue::from_str(&sec_ch_ua_platform)
@@ -1845,6 +1913,10 @@ impl ObscuraHttpClient {
 
     pub async fn set_accept_language(&self, accept_language: &str) {
         *self.accept_language.write().await = accept_language.to_string();
+    }
+
+    pub async fn set_client_hints(&self, hints: Option<ClientHints>) {
+        *self.client_hints.write().await = hints;
     }
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
@@ -2878,6 +2950,39 @@ mod ssrf_tests {
         let request = received.recv().await.unwrap().to_ascii_lowercase();
         assert!(!request.contains("origin:"));
         assert!(request.contains("cookie: same=1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn client_hints_follow_the_user_agent_until_overridden() {
+        let (target, mut received) =
+            http_fixture(vec![ok_response("", "ok"), ok_response("", "ok")]).await;
+        let client = ObscuraHttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        client
+            .set_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36")
+            .await;
+        client.fetch(&target).await.unwrap();
+        let derived = received.recv().await.unwrap().to_ascii_lowercase();
+        assert!(derived.contains("\"google chrome\";v=\"147\""), "{derived}");
+        assert!(derived.contains("sec-ch-ua-platform: \"macos\"\r\n"), "{derived}");
+        assert!(derived.contains("sec-ch-ua-mobile: ?0\r\n"), "{derived}");
+
+        client
+            .set_client_hints(Some(crate::ClientHints::from_brands(
+                [("Chromium", "147"), ("Not\"A", "8")],
+                true,
+                "Android",
+            )))
+            .await;
+        client.fetch(&target.join("second").unwrap()).await.unwrap();
+        let overridden = received.recv().await.unwrap();
+        assert!(
+            overridden.lines().any(|line| line.eq_ignore_ascii_case(
+                "sec-ch-ua: \"Chromium\";v=\"147\", \"Not\\\"A\";v=\"8\""
+            )),
+            "{overridden}"
+        );
+        assert!(overridden.to_ascii_lowercase().contains("sec-ch-ua-mobile: ?1\r\n"), "{overridden}");
+        assert!(overridden.to_ascii_lowercase().contains("sec-ch-ua-platform: \"android\"\r\n"), "{overridden}");
     }
 
     #[tokio::test]

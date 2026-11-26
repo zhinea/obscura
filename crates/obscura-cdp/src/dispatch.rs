@@ -771,7 +771,6 @@ fn is_v8_free_method(method: &str) -> bool {
             | "Network.setRequestInterception"
             | "Network.setBlockedURLs"
             | "Network.setExtraHTTPHeaders"
-            | "Network.setUserAgentOverride"
             | "Network.getCookies"
             | "Network.getAllCookies"
             | "Network.setCookie"
@@ -910,6 +909,8 @@ pub(crate) async fn dispatch_with_deferred(
         "IO" => domains::io::handle(method, &req.params, ctx).await,
         "Input" => domains::input::handle(method, &req.params, ctx, &req.session_id).await,
         "Emulation" => domains::emulation::handle(method, &req.params, ctx, &req.session_id).await,
+        // Obscura's own extensions, for what CDP has no method for.
+        "Obscura" => domains::emulation::handle_obscura(method, &req.params, ctx, &req.session_id).await,
         "Storage" => domains::storage::handle(method, &req.params, ctx, &req.session_id).await,
         "LP" => domains::lp::handle(method, &req.params, ctx, &req.session_id).await,
         "Accessibility" => {

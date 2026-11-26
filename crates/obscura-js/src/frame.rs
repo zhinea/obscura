@@ -945,6 +945,12 @@ mod tests {
         let mut parent = ObscuraJsRuntime::new();
         parent.set_user_agent(user_agent);
         parent.set_platform("Win32", "Windows", "19.0.0");
+        parent.set_languages(Some(&["id-ID".to_string(), "id".to_string()]));
+        parent.set_user_agent_metadata(Some(&serde_json::json!({
+            "brands": [{"brand": "TestAgent", "version": "150"}], "mobile": true,
+        })));
+        parent.set_hardware_overrides(Some(10), Some(16.0));
+        parent.set_timezone(Some("Asia/Jakarta"));
         parent.set_dom(parse_html("<html><body></body></html>"));
         parent.set_url("https://parent.example/");
         parent.run_page_init();
@@ -962,6 +968,14 @@ mod tests {
             "navigator.userAgent",
             "navigator.platform",
             "navigator.userAgentData.platform",
+            "navigator.userAgentData.mobile",
+            "navigator.userAgentData.brands[0].brand",
+            "navigator.languages.join()",
+            "navigator.languages instanceof Array",
+            "String(navigator.hardwareConcurrency)",
+            "String(navigator.deviceMemory)",
+            "String(new Date(0).getTimezoneOffset())",
+            "Intl.DateTimeFormat().resolvedOptions().timeZone",
         ] {
             assert_eq!(
                 frame.evaluate(&mut parent, surface).unwrap(),
@@ -972,6 +986,12 @@ mod tests {
         assert_eq!(
             frame.evaluate(&mut parent, "navigator.userAgent").unwrap(),
             serde_json::json!(user_agent)
+        );
+        assert_eq!(
+            frame
+                .evaluate(&mut parent, "[navigator.languages.join(), navigator.languages instanceof Array, String(navigator.hardwareConcurrency), String(new Date(0).getTimezoneOffset())]")
+                .unwrap(),
+            serde_json::json!(["id-ID,id", true, "10", "-420"])
         );
     }
 

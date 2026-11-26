@@ -1058,7 +1058,13 @@ impl ObscuraJsRuntime {
     ) {
         use deno_core::v8;
 
-        const IDENTITY_GLOBALS: [&str; 7] = [
+        const IDENTITY_GLOBALS: [&str; 13] = [
+            "__obscura_language",
+            "__obscura_languages",
+            "__obscura_ua_metadata",
+            "__obscura_tz",
+            "__obscura_hw_override",
+            "__obscura_mem_override",
             "__obscura_ua",
             "__obscura_platform",
             "__obscura_ua_platform",
@@ -1686,7 +1692,7 @@ impl ObscuraJsRuntime {
         let _ = self.execute_runtime_script(
             "<set-locale>",
             format!(
-                "globalThis.__obscura_language = {};",
+                "globalThis.__obscura_language = {};globalThis.__obscura_sync_intl();",
                 js_string_literal(locale)
             ),
         );
@@ -1700,6 +1706,69 @@ impl ObscuraJsRuntime {
                 js_string_literal(platform),
                 js_string_literal(ua_platform),
                 js_string_literal(ua_platform_version),
+            ),
+        );
+    }
+
+    /// `navigator.languages` from a CDP `acceptLanguage` override. `None`
+    /// returns the list to the one derived from the locale.
+    pub fn set_languages(&mut self, languages: Option<&[String]>) {
+        let value = languages
+            .filter(|languages| !languages.is_empty())
+            .and_then(|languages| serde_json::to_string(languages).ok())
+            .map_or_else(|| "undefined".to_string(), |json| js_string_literal(&json));
+        let _ = self.execute_runtime_script(
+            "<set-languages>",
+            format!("globalThis.__obscura_languages = {value};"),
+        );
+    }
+
+    /// `navigator.userAgentData` from a CDP `userAgentMetadata` override.
+    pub fn set_user_agent_metadata(&mut self, metadata: Option<&serde_json::Value>) {
+        let value = metadata
+            .filter(|metadata| metadata.is_object())
+            .and_then(|metadata| serde_json::to_string(metadata).ok())
+            .map_or_else(|| "undefined".to_string(), |json| js_string_literal(&json));
+        let _ = self.execute_runtime_script(
+            "<set-ua-metadata>",
+            format!("globalThis.__obscura_ua_metadata = {value};"),
+        );
+    }
+
+    /// Emulated IANA timezone for Date and Intl. `None` restores the process
+    /// zone. An id ICU does not know is dropped by the page.
+    pub fn set_timezone(&mut self, timezone: Option<&str>) {
+        let value = timezone
+            .filter(|timezone| !timezone.is_empty())
+            .map(js_string_literal)
+            .unwrap_or_else(|| "undefined".to_string());
+        let _ = self.execute_runtime_script(
+            "<set-timezone>",
+            format!("globalThis.__obscura_tz = {value};globalThis.__obscura_sync_intl();"),
+        );
+    }
+
+    /// Whether ICU accepts `timezone` as a zone id.
+    pub fn is_valid_timezone(&mut self, timezone: &str) -> bool {
+        self.evaluate(&format!(
+            "globalThis.__obscura_valid_timezone({})",
+            js_string_literal(timezone)
+        )) == Ok(serde_json::Value::Bool(true))
+    }
+
+    /// `navigator.hardwareConcurrency` / `navigator.deviceMemory` overrides.
+    /// `None` returns each to the per-page fingerprint value.
+    pub fn set_hardware_overrides(&mut self, concurrency: Option<u32>, device_memory: Option<f64>) {
+        let concurrency = concurrency
+            .filter(|value| *value > 0)
+            .map_or_else(|| "undefined".to_string(), |value| value.to_string());
+        let device_memory = device_memory
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map_or_else(|| "undefined".to_string(), |value| value.to_string());
+        let _ = self.execute_runtime_script(
+            "<set-hardware>",
+            format!(
+                "globalThis.__obscura_hw_override = {concurrency};globalThis.__obscura_mem_override = {device_memory};"
             ),
         );
     }

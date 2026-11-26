@@ -208,6 +208,43 @@ pub struct StealthHttpClient {
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     user_agent: Option<String>,
+    identity: RwLock<StealthIdentity>,
+}
+
+/// Request identity set over CDP (`Network.setUserAgentOverride`). Each field
+/// replaces the matching header of the TLS emulation profile; `None` keeps it.
+#[cfg(feature = "stealth")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StealthIdentity {
+    pub user_agent: Option<String>,
+    pub accept_language: Option<String>,
+    pub client_hints: Option<crate::client::ClientHints>,
+}
+
+#[cfg(feature = "stealth")]
+impl StealthIdentity {
+    /// Add the identity headers a request has not set for itself.
+    fn apply(
+        &self,
+        mut req: wreq::RequestBuilder,
+        is_set: impl Fn(&str) -> bool,
+    ) -> wreq::RequestBuilder {
+        if let Some(language) = self.accept_language.as_deref().filter(|_| !is_set("accept-language")) {
+            req = req.header("accept-language", language);
+        }
+        if let Some(hints) = &self.client_hints {
+            if !is_set("sec-ch-ua") {
+                req = req.header("sec-ch-ua", hints.sec_ch_ua.as_str());
+            }
+            if !is_set("sec-ch-ua-mobile") {
+                req = req.header("sec-ch-ua-mobile", hints.mobile_header());
+            }
+            if !is_set("sec-ch-ua-platform") {
+                req = req.header("sec-ch-ua-platform", hints.platform_header());
+            }
+        }
+        req
+    }
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -305,7 +342,13 @@ impl StealthHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            identity: RwLock::new(StealthIdentity::default()),
         }
+    }
+
+    /// Replaces the CDP identity override; the default clears it.
+    pub async fn set_identity(&self, identity: StealthIdentity) {
+        *self.identity.write().await = identity;
     }
 
     /// Overrides the emulation's User-Agent for every request (`--user-agent`).
@@ -319,9 +362,10 @@ impl StealthHttpClient {
     pub async fn user_agent(&self) -> String {
         self.extra_headers.read().await.iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-            .map(|(_, value)| value.as_str())
-            .or(self.user_agent.as_deref())
-            .unwrap_or(STEALTH_USER_AGENT).to_string()
+            .map(|(_, value)| value.to_string())
+            .or(self.identity.read().await.user_agent.clone())
+            .or(self.user_agent.clone())
+            .unwrap_or_else(|| STEALTH_USER_AGENT.to_string())
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
@@ -455,10 +499,13 @@ impl StealthHttpClient {
             let extra_headers = self.extra_headers.read().await;
             let supplied = request_headers.as_ref();
             let effective_headers = supplied.unwrap_or(&extra_headers);
+            let identity = self.identity.read().await.clone();
             if let Some(ua) = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
+                .or(identity.user_agent.as_ref())
                 .or(self.user_agent.as_ref()) {
                 req = req.header("user-agent", ua.as_str());
             }
+            req = identity.apply(req, |name| effective_headers.keys().any(|key| key.eq_ignore_ascii_case(name)));
             for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
                 if k.eq_ignore_ascii_case("origin") {
                     continue;
@@ -659,11 +706,16 @@ impl StealthHttpClient {
             }
         }
         let extra_headers = self.extra_headers.read().await;
+        let identity = self.identity.read().await.clone();
         if let Some(ua) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v)
             .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v))
+            .or(identity.user_agent.as_ref())
             .or(self.user_agent.as_ref()) {
             req = req.header("user-agent", ua.as_str());
         }
+        req = identity.apply(req, |name| {
+            headers.keys().chain(extra_headers.keys()).any(|key| key.eq_ignore_ascii_case(name))
+        });
         for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -786,6 +838,50 @@ mod tests {
                     .map(|(_,value)|value.trim()).collect::<Vec<_>>();
                 assert_eq!(agents,vec![if override_mode == 2 {"RequestUA/3.0"} else if extra {"HeaderUA/2.0"} else {"TestingUA/1.0"}],"scripted={scripted}, override={override_mode}: {wire}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_identity_override_replaces_the_emulation_headers_once() {
+        for scripted in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+            client.set_identity(crate::StealthIdentity {
+                user_agent: Some("IdentityUA/147.0".into()),
+                accept_language: Some("id-ID,id;q=0.9,en;q=0.8".into()),
+                client_hints: Some(crate::client::ClientHints::from_brands(
+                    [("Google Chrome", "147"), ("Chromium", "147")], false, "macOS",
+                )),
+            }).await;
+            assert_eq!(client.user_agent().await, "IdentityUA/147.0");
+            let response = if scripted {
+                client.send_single("GET", &url, &std::collections::HashMap::new(), &[], true, true).await.unwrap()
+            } else {
+                client.fetch(&url).await.unwrap()
+            };
+            assert_eq!(response.status, 200);
+            let wire = server.join().unwrap();
+            let values = |name: &str| wire.lines().filter_map(|line| line.split_once(':'))
+                .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim().to_string()).collect::<Vec<_>>();
+            assert_eq!(values("user-agent"), ["IdentityUA/147.0"], "scripted={scripted}: {wire}");
+            assert_eq!(values("accept-language"), ["id-ID,id;q=0.9,en;q=0.8"], "scripted={scripted}: {wire}");
+            assert_eq!(values("sec-ch-ua"), [r#""Google Chrome";v="147", "Chromium";v="147""#], "scripted={scripted}: {wire}");
+            assert_eq!(values("sec-ch-ua-mobile"), ["?0"], "scripted={scripted}: {wire}");
+            assert_eq!(values("sec-ch-ua-platform"), [r#""macOS""#], "scripted={scripted}: {wire}");
         }
     }
 
@@ -1016,6 +1112,7 @@ mod tests {
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             user_agent: None,
+            identity: Default::default(),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
