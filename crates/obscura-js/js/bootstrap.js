@@ -2173,7 +2173,7 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   // The parentNode-based path never crosses a shadow boundary, so the tree
   // root (last path entry, or the target itself) tells which tree every node
   // on the path belongs to.
-  event._inShadowTree = (path.length ? path[path.length - 1] : target) instanceof ShadowRoot;
+  event._inShadowTree = (path.length ? path[path.length - 1] : target) instanceof _NativeShadowRoot;
   // Detached nodes have no event parent. Connected paths reach Window through
   // Document, except for load, whose Document parent is null by specification.
   const reachesDocument = target === document || path[path.length - 1] === document;
@@ -2535,7 +2535,7 @@ function _nodeDocumentOf(node) {
   let root = node;
   for (let parent = root.parentNode; parent; parent = parent.parentNode) root = parent;
   if (root.nodeType === 9 && root._detached) return root;
-  if (root instanceof ShadowRoot && root.host) return _nodeDocumentOf(root.host);
+  if (root instanceof _NativeShadowRoot && root.host) return _nodeDocumentOf(root.host);
   return root._nodeDocument || globalThis.document;
 }
 function _stampNodeDocument(node, doc) {
@@ -2614,6 +2614,14 @@ function _isHostIncludingInclusiveAncestor(node, parent) {
   return _dom("is_host_including_inclusive_ancestor", node._nid, parent._nid) === "true";
 }
 
+// The engine's own ShadowRoot class. Internals must test against this, never
+// against the page-visible global: the ShadyDOM polyfill (YouTube, Studio)
+// replaces `window.ShadowRoot` with its ShadyRoot, a plain DocumentFragment
+// with a swapped prototype. Reading the global made every such fragment look
+// like a real shadow root, so appendChild rejected it with HierarchyRequestError
+// and Polymer could not stamp the app.
+let _NativeShadowRoot = null;
+
 // "Ensure pre-insertion validity" and the validity checks of "replace"
 // (`replacing` true). Steps run in the spec's order because the order is
 // observable through which exception is thrown.
@@ -2642,7 +2650,7 @@ function _ensureInsertionValidity(parent, node, child, method, replacing) {
   }
   const nodeType = node.nodeType;
   if ((nodeType !== 1 && nodeType !== 3 && nodeType !== 4 && nodeType !== 7
-      && nodeType !== 8 && nodeType !== 10 && nodeType !== 11) || node instanceof ShadowRoot) {
+      && nodeType !== 8 && nodeType !== 10 && nodeType !== 11) || node instanceof _NativeShadowRoot) {
     throw _mutationError(
       method,
       `Nodes of type '${node.nodeName}' may not be inserted inside nodes of type '${parent.nodeName}'.`,
@@ -2723,7 +2731,7 @@ function _convertNodesIntoNode(nodes, context) {
 function _preInsertConverted(parent, args, context, reference, method) {
   if (args.length === 1 && _isDomNode(args[0])) return _preInsertNode(parent, args[0], reference(), method);
   const parentType = parent.nodeType;
-  if (args.length > 1 && (parentType === 1 || parentType === 11) && !(parent instanceof ShadowRoot)) {
+  if (args.length > 1 && (parentType === 1 || parentType === 11) && !(parent instanceof _NativeShadowRoot)) {
     const nodes = _plainInsertionNodes(parent, args, context);
     const child = nodes && reference();
     if (nodes && (child === null || (!nodes.includes(child) && child.parentNode === parent))) {
@@ -3147,7 +3155,7 @@ class Node {
   }
   getRootNode(options) {
     const root = _wrap(+_dom("node_root", this._nid));
-    if (options?.composed && root instanceof ShadowRoot) {
+    if (options?.composed && root instanceof _NativeShadowRoot) {
       return root.host.getRootNode(options);
     }
     return root;
@@ -11383,7 +11391,7 @@ globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNode
   });
 };
 
-globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
+globalThis.ShadowRoot = _NativeShadowRoot = class ShadowRoot extends DocumentFragment {
   constructor(nid, host, options) {
     super(nid);
     this._host = host;
@@ -11400,7 +11408,7 @@ globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
   get clonable() { return this._clonable; }
   get serializable() { return this._serializable; }
   _assertInsertable(node, operation) {
-    const createsComposedCycle = node instanceof ShadowRoot
+    const createsComposedCycle = node instanceof _NativeShadowRoot
       || node === this._host
       || !!(node?.contains && node.contains(this._host));
     if (createsComposedCycle) {
@@ -14714,7 +14722,7 @@ function _slotDirectAssigned(slot) {
   const ids = _domParse("assigned_nodes", slot._nid);
   if (ids === null || ids === undefined) return null; // not an HTML slot in a shadow tree
   const root = slot.getRootNode();
-  if (root instanceof ShadowRoot && root.slotAssignment === 'manual') return [];
+  if (root instanceof _NativeShadowRoot && root.slotAssignment === 'manual') return [];
   return ids.map(_wrap).filter(Boolean);
 }
 function _slotFallbackChildren(slot) {
@@ -15418,7 +15426,47 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
   _proto.prepend = Element.prototype.prepend;
   _proto.replaceChildren = Element.prototype.replaceChildren;
 }
-globalThis.EventTarget = Node;
+// EventTarget is its own interface at the root of the event-target chains, as
+// in browsers: Node.prototype, Window.prototype and
+// XMLHttpRequestEventTarget.prototype all inherit from EventTarget.prototype.
+// It used to be an alias of Node, which left `window` outside the chain
+// (`window instanceof EventTarget` was false). Code that extends
+// EventTarget.prototype and expects every target to see it then breaks on
+// window: the ShadyDOM polyfill (webcomponents-sd.js, forced by YouTube and
+// YouTube Studio) installs `__shady_dispatchEvent` there and calls
+// `window.__shady_dispatchEvent(...)`, which threw "this.node.__shady_dispatchEvent
+// is not a function" on every Polymer event and left the page blank.
+globalThis.EventTarget = class EventTarget {
+  addEventListener(type, callback, options) {
+    _eventTargetAdd(this == null ? globalThis : this, type, callback, options);
+  }
+  removeEventListener(type, callback, options) {
+    _eventTargetRemove(this == null ? globalThis : this, type, callback, options);
+  }
+  dispatchEvent(event) {
+    return _eventTargetDispatch(this == null ? globalThis : this, event, true);
+  }
+};
+_markNative(EventTarget.prototype.addEventListener);
+_markNative(EventTarget.prototype.removeEventListener);
+_markNative(EventTarget.prototype.dispatchEvent);
+Object.setPrototypeOf(Node, EventTarget);
+Object.setPrototypeOf(Node.prototype, EventTarget.prototype);
+Object.setPrototypeOf(globalThis.Window.prototype, EventTarget.prototype);
+if (typeof XMLHttpRequestEventTarget === "function"
+    && Object.getPrototypeOf(XMLHttpRequestEventTarget.prototype) === Object.prototype) {
+  Object.setPrototypeOf(XMLHttpRequestEventTarget.prototype, EventTarget.prototype);
+}
+// Hang Window.prototype at the top of the global object's own prototype chain,
+// so `window` reaches EventTarget.prototype without disturbing whatever the
+// embedder put between the global and Object.prototype.
+{
+  let top = globalThis;
+  for (let next = Object.getPrototypeOf(top); next && next !== Object.prototype && next !== globalThis.Window.prototype; next = Object.getPrototypeOf(top)) top = next;
+  if (Object.getPrototypeOf(top) === Object.prototype) {
+    try { Object.setPrototypeOf(top, globalThis.Window.prototype); } catch (_) { /* immutable global prototype: leave as is */ }
+  }
+}
 globalThis.HTMLCollection = class HTMLCollection extends Array {
   item(i) {
     i = i >>> 0;
@@ -17629,7 +17677,7 @@ function _shadowRootForHost(host, includeClosed) {
   if (!includeClosed && parts[1] !== 'open') return null;
   const rootNid = +parts[0];
   let root = _cache.get(rootNid);
-  if (!(root instanceof ShadowRoot)) {
+  if (!(root instanceof _NativeShadowRoot)) {
     root = new ShadowRoot(rootNid, host, { mode: parts[1] });
     _cache.set(rootNid, root);
   }
@@ -19578,7 +19626,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.importNode) {
   Document.prototype.importNode = function(node) {
     const deep = arguments[1];
     _requireNodeArgument(node, "importNode", 1, "Document");
-    if (node.nodeType === 9 || node instanceof ShadowRoot) {
+    if (node.nodeType === 9 || node instanceof _NativeShadowRoot) {
       throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", "NotSupportedError");
     }
     const clone = node.cloneNode(!!deep);
@@ -19597,7 +19645,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.adoptNode) {
     if (node.nodeType === 9) {
       throw new DOMException("Failed to execute 'adoptNode' on 'Document': The node provided is a document, which may not be adopted.", "NotSupportedError");
     }
-    if (node instanceof ShadowRoot) {
+    if (node instanceof _NativeShadowRoot) {
       throw new DOMException("Failed to execute 'adoptNode' on 'Document': The node provided is a shadow root, which may not be adopted.", "HierarchyRequestError");
     }
     const parent = node.parentNode;
@@ -19804,13 +19852,13 @@ const _installCaretGeometry = (function _installCaretGeometry() {
     }
     const roots = shadowRoots === undefined ? [] : Array.from(shadowRoots);
     for (const root of roots) {
-      if (!(root instanceof ShadowRoot)) throw new TypeError('Expected a ShadowRoot');
+      if (!(root instanceof _NativeShadowRoot)) throw new TypeError('Expected a ShadowRoot');
     }
     const state = nativeCaret(this, x, y);
     if (!state) return null;
     let root = state.node.getRootNode();
-    while (root instanceof ShadowRoot && !roots.some(allowed => {
-      for (let current = allowed; current instanceof ShadowRoot; current = current.host.getRootNode()) {
+    while (root instanceof _NativeShadowRoot && !roots.some(allowed => {
+      for (let current = allowed; current instanceof _NativeShadowRoot; current = current.host.getRootNode()) {
         if (current === root) return true;
       }
       return false;
