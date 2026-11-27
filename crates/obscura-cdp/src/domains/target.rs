@@ -12,6 +12,12 @@ pub async fn handle(
 ) -> Result<Value, String> {
     match method {
         "setDiscoverTargets" => {
+            let discover = params.get("discover").and_then(Value::as_bool).unwrap_or(true);
+            if let Some(session) = parent_session_id {
+                if discover { ctx.discover_sessions.insert(session.clone()); }
+                else { ctx.discover_sessions.remove(session); }
+            }
+            if !discover { return Ok(json!({})); }
             ctx.pending_events.push(CdpEvent::new(
                 "Target.targetCreated",
                 json!({
@@ -26,20 +32,13 @@ pub async fn handle(
                     }
                 }),
             ));
-            for page in &ctx.pages {
+            let infos: Vec<Value> = ctx.pages.iter()
+                .filter_map(|page| crate::popups::target_info(ctx, &page.id, false))
+                .collect();
+            for info in infos {
                 ctx.pending_events.push(CdpEvent::new(
                     "Target.targetCreated",
-                    json!({
-                        "targetInfo": {
-                            "targetId": page.id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": false,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
-                    }),
+                    json!({ "targetInfo": info }),
                 ));
             }
             Ok(json!({}))
@@ -48,17 +47,7 @@ pub async fn handle(
             let targets: Vec<Value> = ctx
                 .pages
                 .iter()
-                .map(|page| {
-                    json!({
-                        "targetId": page.id,
-                        "type": "page",
-                        "title": page.title,
-                        "url": page.url_string(),
-                        "attached": true,
-                        "canAccessOpener": false,
-                        "browserContextId": page.context.id,
-                    })
-                })
+                .filter_map(|page| crate::popups::target_info(ctx, &page.id, true))
                 .collect();
             Ok(json!({ "targetInfos": targets }))
         }
@@ -224,7 +213,20 @@ pub async fn handle(
             close_target(ctx, target_id);
             Ok(json!({ "success": true }))
         }
-        "setAutoAttach" => Ok(json!({})),
+        "setAutoAttach" => {
+            // Only the browser-level form matters here: it is what makes a
+            // client expect every new page, popups included, to arrive already
+            // attached. On a page session it concerns that page's own children.
+            let browser_level = match parent_session_id {
+                None => true,
+                Some(session) => ctx.sessions.get(session).is_some_and(|target| target == "browser"),
+            };
+            if browser_level {
+                let enabled = params.get("autoAttach").and_then(Value::as_bool).unwrap_or(false);
+                ctx.browser_auto_attach = enabled.then(|| parent_session_id.clone());
+            }
+            Ok(json!({}))
+        }
         "detachFromTarget" => {
             if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
                 let page_id = ctx.detach_session(session_id);
@@ -298,18 +300,8 @@ pub async fn handle(
                 .or(session_target.as_deref());
             match target_id {
                 Some(id) => {
-                    let page = ctx.get_page(id).ok_or("Target not found")?;
-                    Ok(json!({
-                        "targetInfo": {
-                            "targetId": id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": true,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
-                    }))
+                    let info = crate::popups::target_info(ctx, id, true).ok_or("Target not found")?;
+                    Ok(json!({ "targetInfo": info }))
                 }
                 None => {
                     // canAccessOpener is required on every TargetInfo per the

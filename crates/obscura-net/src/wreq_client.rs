@@ -685,6 +685,23 @@ impl StealthHttpClient {
         store_cookies: bool,
         max_body_bytes: usize,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
+        self.send_single_upload_with_context(method, url, headers, UploadBody::Bytes(body),
+            cookie_context, store_cookies, max_body_bytes).await
+    }
+
+    /// Same as `send_single_headers_with_context`, with a request body that
+    /// may be a range of a local file streamed from disk in small chunks, so a
+    /// large upload is never held in memory.
+    pub async fn send_single_upload_with_context(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &HashMap<String, String>,
+        body: UploadBody<'_>,
+        cookie_context: Option<SameSiteContext>,
+        store_cookies: bool,
+        max_body_bytes: usize,
+    ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         if is_tracker_blocked(url, self.block_trackers) {
             tracing::debug!("Blocked tracker: {}", url);
             return Ok(StealthResponseHeaders {
@@ -723,8 +740,21 @@ impl StealthHttpClient {
         for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
             req = req.header(k.as_str(), v.as_str());
         }
-        if !body.is_empty() {
-            req = req.body(body.to_vec());
+        match body {
+            UploadBody::Bytes(bytes) => {
+                if !bytes.is_empty() {
+                    req = req.body(bytes.to_vec());
+                }
+            }
+            UploadBody::File(file) => {
+                let stream = file_range_stream(file)
+                    .map_err(|error| ObscuraNetError::Network(format!("cannot read upload file: {error}")))?;
+                // A stream has no known size, so state it: upload endpoints
+                // (resumable protocols in particular) require Content-Length.
+                req = req
+                    .header("content-length", file.length.to_string())
+                    .body(wreq::Body::wrap_stream(stream));
+            }
         }
 
         let in_flight = InFlightGuard::new(&self.in_flight);
@@ -767,6 +797,56 @@ impl StealthHttpClient {
     pub fn is_network_idle(&self) -> bool {
         self.active_requests() == 0
     }
+}
+
+/// A request body for `send_single_upload_with_context`.
+pub enum UploadBody<'a> {
+    Bytes(&'a [u8]),
+    File(&'a FileUpload),
+}
+
+/// A byte range of a local file to send as a request body.
+#[derive(Clone, Debug)]
+pub struct FileUpload {
+    pub path: std::path::PathBuf,
+    pub offset: u64,
+    pub length: u64,
+    /// Bytes handed to the transport so far, for upload progress.
+    pub sent: Arc<std::sync::atomic::AtomicU64>,
+}
+
+const FILE_UPLOAD_CHUNK: usize = 64 * 1024;
+
+/// Yields `file`'s range in 64 KiB chunks. The file is opened and positioned
+/// up front so a missing file fails the request instead of truncating it.
+fn file_range_stream(
+    file: &FileUpload,
+) -> std::io::Result<impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut handle = std::fs::File::open(&file.path)?;
+    handle.seek(SeekFrom::Start(file.offset))?;
+    let sent = file.sent.clone();
+    sent.store(0, std::sync::atomic::Ordering::Relaxed);
+    Ok(futures_util::stream::unfold((handle, file.length), move |(mut handle, remaining)| {
+        let sent = sent.clone();
+        async move {
+            if remaining == 0 {
+                return None;
+            }
+            let want = remaining.min(FILE_UPLOAD_CHUNK as u64) as usize;
+            let mut chunk = vec![0u8; want];
+            // Local disk, 64 KiB: a short blocking read, like the file:// loader.
+            match handle.read_exact(&mut chunk) {
+                Ok(()) => {
+                    sent.fetch_add(want as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some((Ok(chunk), (handle, remaining - want as u64)))
+                }
+                // The file shrank under us: fail the body rather than send a
+                // length that disagrees with Content-Length.
+                Err(error) => Some((Err(error), (handle, 0))),
+            }
+        }
+    }))
 }
 
 #[cfg(all(test, feature = "stealth"))]

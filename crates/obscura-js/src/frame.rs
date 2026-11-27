@@ -648,7 +648,7 @@ mod tests {
             .expect("frame realm");
         assert_eq!(parent.evaluate(r#"(() => {
             const element = globalThis.__obscura_frameObjects[1].document.body;
-            const getter = Object.getOwnPropertyDescriptor(Element.prototype, 'style').get;
+            const getter = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'style').get;
             const borrowed = getter.call(element);
             const same = borrowed === element.style;
             element.setAttribute('style', 'color: blue');
@@ -1957,7 +1957,7 @@ mod tests {
         );
         assert_eq!(
             rt.evaluate("(() => { try { new FileList(); return 'no-throw'; } catch (e) { return e.name + ': ' + e.message; } })()").unwrap(),
-            serde_json::json!("TypeError: Illegal constructor")
+            serde_json::json!("TypeError: Failed to construct 'FileList': Illegal constructor")
         );
     }
 

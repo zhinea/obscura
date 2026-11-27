@@ -107,6 +107,9 @@ pub enum PseudoClass {
     Enabled,
     Disabled,
     Checked,
+    /// `:defined`: a built-in element, or a custom element whose name has
+    /// been registered with the document's custom element registry.
+    Defined,
     /// `:link` / `:any-link`: an `<a>`/`<area>` with an `href`. Extremely
     /// common (`a:link { color: ... }` is the standard way sites set their
     /// base link color), so treating it as unsupported silently drops the
@@ -155,6 +158,7 @@ impl ToCss for PseudoClass {
             PseudoClass::Enabled => dest.write_str(":enabled"),
             PseudoClass::Disabled => dest.write_str(":disabled"),
             PseudoClass::Checked => dest.write_str(":checked"),
+            PseudoClass::Defined => dest.write_str(":defined"),
             PseudoClass::Link => dest.write_str(":link"),
             PseudoClass::Visited => dest.write_str(":visited"),
         }
@@ -234,6 +238,7 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
             "enabled" => Ok(PseudoClass::Enabled),
             "disabled" => Ok(PseudoClass::Disabled),
             "checked" => Ok(PseudoClass::Checked),
+            "defined" => Ok(PseudoClass::Defined),
             "link" | "any-link" => Ok(PseudoClass::Link),
             "visited" => Ok(PseudoClass::Visited),
             _ => Err(cssparser::ParseError {
@@ -282,6 +287,23 @@ impl<'a> DomElement<'a> {
     /// A boolean HTML attribute's presence (its value does not matter: per
     /// HTML, `disabled=""`, `disabled="disabled"`, and bare `disabled` are
     /// all equally "set").
+    /// `:defined`. Built-in elements are always defined; an element with a
+    /// custom element name is defined once that name is registered (elements
+    /// in the document are upgraded as part of registration).
+    fn is_defined(&self) -> bool {
+        let name = self.tree.with_node(self.node_id, |n| {
+            n.as_element().map(|name| {
+                let is_html = name.ns.as_ref() == "http://www.w3.org/1999/xhtml";
+                (is_html, name.local.to_string())
+            })
+        }).flatten();
+        match name {
+            Some((true, local)) if local.contains('-') => self.tree.is_custom_element_defined(&local),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     fn has_boolean_attr(&self, name: &str) -> bool {
         self.tree
             .with_node(self.node_id, |n| n.get_attribute(name).is_some())
@@ -489,6 +511,7 @@ impl<'a> Element for DomElement<'a> {
     ) -> bool {
         match pc {
             PseudoClass::Link => self.is_link(),
+            PseudoClass::Defined => self.is_defined(),
             PseudoClass::Visited => false,
             // :enabled/:disabled/:checked reflect real, static DOM state (the
             // disabled/checked attributes), not live user interaction, so

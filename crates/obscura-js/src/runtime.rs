@@ -1355,6 +1355,31 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().session_storage = Some(storage);
     }
 
+    /// Registers a local file for a file-backed `File` in this document and
+    /// returns its token and size. Only the automation client's
+    /// DOM.setFileInputFiles reaches this.
+    pub fn register_file_blob(&self, path: &std::path::Path) -> std::io::Result<(u32, u64)> {
+        let metadata = std::fs::metadata(path)?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        // Fail now, with the path in the error, rather than at first read.
+        std::fs::File::open(path)?;
+        let mut state = self.state.borrow_mut();
+        let token = state.file_blobs.len() as u32 + 1;
+        state.file_blobs.insert(token, crate::ops::FileBlobSource {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+        });
+        Ok((token, metadata.len()))
+    }
+
+    /// Install the page-owned links to the opener and to popups, so they
+    /// survive the runtime being rebuilt on navigation.
+    pub fn set_window_links(&self, links: crate::ops::SharedWindowLinks) {
+        self.state.borrow_mut().window_links = links;
+    }
+
     pub fn set_http_client(&self, client: std::sync::Arc<obscura_net::ObscuraHttpClient>) {
         let mut state = self.state.borrow_mut();
         state.http_client = Some(client);
@@ -1483,6 +1508,12 @@ impl ObscuraJsRuntime {
 
     pub fn set_blocked_urls(&self, patterns: Vec<String>) {
         self.state.borrow_mut().blocked_urls = patterns;
+    }
+
+    /// Queues a document navigation, as `location.assign` would.
+    pub fn queue_navigation(&self, url: &str) {
+        self.state.borrow_mut().pending_navigation =
+            Some((url.to_string(), "GET".to_string(), String::new()));
     }
 
     pub fn take_pending_navigation(&self) -> Option<(String, String, String)> {
@@ -2930,7 +2961,9 @@ impl ObscuraJsRuntime {
             v8::scope_with_context!(scope, entered.v8_isolate(), context.clone());
             v8::tc_scope!(let scope, scope);
             let source = v8::String::new(scope, expression).ok_or("CDP source allocation failed")?;
-            let name = v8::String::new(scope, "<eval-remote>").ok_or("CDP origin allocation failed")?;
+            // An empty resource name, as Chrome gives Runtime.evaluate: V8 then
+            // prints these frames as `at <anonymous>:1:1` in Error.stack.
+            let name = v8::String::new(scope, "").ok_or("CDP origin allocation failed")?;
             let origin = v8::ScriptOrigin::new(
                 scope, name.into(), 0, 0, false, 0, None, false, false, false, None,
             );
@@ -6064,7 +6097,8 @@ mod tests {
     #[test]
     fn bootstrap_source_uses_ascii_snapshot_storage() {
         let source = include_str!("../js/bootstrap.js")
-            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"));
+            .replace("/* INDEXED_DB */", include_str!("../js/indexed_db.js"))
+            .replace("/* PLATFORM_EXT */", include_str!("../js/platform_ext.js"));
         assert!(source.is_ascii(), "use Unicode escapes in bootstrap literals so source can be shared");
         if cfg!(obscura_external_bootstrap) {
             assert_eq!(super::SNAPSHOT.windows(source.len())

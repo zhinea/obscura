@@ -1350,6 +1350,14 @@ async fn cdp_processor(
     let mut pending_runtime = Vec::<PendingRuntimeReply>::new();
 
     loop {
+        // Cross-window traffic (window.open, opener.postMessage, close) queued
+        // by whatever just ran: a command, a navigation's scripts, a pump turn.
+        // Done here, between tasks, because it touches several pages at once.
+        if crate::popups::sync_window_links(&mut ctx) {
+            forward_pending_events(&mut ctx, connection_reply_tx.as_ref());
+            idle_pages.clear();
+            runtime_pump_armed = true;
+        }
         let mut index = 0;
         while index < pending_runtime.len() {
             if !pending_runtime[index].evaluation.ready(&mut ctx) { index += 1; continue; }
@@ -1409,6 +1417,11 @@ async fn cdp_processor(
                     }
                     service_live_page_render_resources(&mut ctx);
                     sync_live_page_background_events(&mut ctx);
+                    // window.open / opener traffic queued during this turn.
+                    if crate::popups::sync_window_links(&mut ctx) {
+                        idle_pages.clear();
+                        runtime_pump_armed = true;
+                    }
                     dispatch::drain_runtime_events(&mut ctx);
                     dispatch::drain_binding_calls(&mut ctx);
                     dispatch::drain_frame_events(&mut ctx);

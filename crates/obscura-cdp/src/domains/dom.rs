@@ -547,15 +547,33 @@ pub async fn handle(
             run_file_input_command(page, &function, object_id, json!([]), true).await?;
 
             let mut specs = Vec::with_capacity(paths.len());
+            // Files above this stay on disk: the page gets a File whose bytes are
+            // read in ranges when a script slices, streams or uploads it, instead
+            // of the whole file crossing into the JS heap as base64.
+            const INLINE_FILE_LIMIT: u64 = 256 * 1024;
             for p in &paths {
-                let bytes = std::fs::read(p)
+                let path = std::path::Path::new(p);
+                let metadata = std::fs::metadata(path)
                     .map_err(|e| format!("setFileInputFiles: cannot read '{}': {}", p, e))?;
-                let name = std::path::Path::new(p)
+                let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("file")
                     .to_string();
-                specs.push(json!({ "name": name, "type": guess_mime(p), "b64": encode_base64(&bytes) }));
+                let last_modified = metadata.modified().ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|elapsed| elapsed.as_millis() as u64);
+                if metadata.len() > INLINE_FILE_LIMIT {
+                    let (token, size) = page.register_file_blob(path)
+                        .map_err(|e| format!("setFileInputFiles: cannot read '{}': {}", p, e))?;
+                    specs.push(json!({ "name": name, "type": guess_mime(p), "token": token,
+                        "size": size, "lastModified": last_modified }));
+                    continue;
+                }
+                let bytes = std::fs::read(p)
+                    .map_err(|e| format!("setFileInputFiles: cannot read '{}': {}", p, e))?;
+                specs.push(json!({ "name": name, "type": guess_mime(p), "b64": encode_base64(&bytes),
+                    "lastModified": last_modified }));
             }
 
             run_file_input_command(page, &function, object_id, json!(specs), false).await?;

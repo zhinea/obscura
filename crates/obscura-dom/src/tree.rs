@@ -328,6 +328,8 @@ pub(crate) struct DomTreeInner {
     /// Full-document HTML parsing enables declarative shadow roots. Fragment
     /// parsing (including innerHTML) deliberately leaves this false.
     pub(crate) allow_declarative_shadow_roots: bool,
+    /// Custom element names registered for this document (`:defined`).
+    defined_custom_elements: HashSet<String>,
     // Whether the document was parsed in (full) quirks mode. In quirks mode CSS
     // class and id selectors match ASCII-case-insensitively.
     pub(crate) quirks: bool,
@@ -365,6 +367,7 @@ impl DomTree {
                 shadow_roots: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
                 allow_declarative_shadow_roots: false,
+                defined_custom_elements: HashSet::new(),
                 quirks: false,
             }),
         }
@@ -569,6 +572,15 @@ impl DomTree {
     }
 
     /// Record whether the document was parsed in (full) quirks mode.
+    /// Records a custom element name as registered, for `:defined`.
+    pub fn define_custom_element(&self, name: &str) {
+        self.inner.borrow_mut().defined_custom_elements.insert(name.to_string());
+    }
+
+    pub fn is_custom_element_defined(&self, name: &str) -> bool {
+        self.inner.borrow().defined_custom_elements.contains(name)
+    }
+
     pub fn set_quirks(&self, quirks: bool) {
         self.inner.borrow_mut().quirks = quirks;
     }

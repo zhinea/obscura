@@ -82,6 +82,14 @@ pub struct CdpContext {
     page_counter: u32,
     browser_context_counter: u32,
     target_session_counter: u64,
+    /// Opener/popup pairs created by `window.open`.
+    pub(crate) window_relations: Vec<crate::popups::WindowRelation>,
+    /// Sessions that called Target.setDiscoverTargets; target events for
+    /// popups are repeated on each (the sessionless copy is always sent).
+    pub(crate) discover_sessions: HashSet<String>,
+    /// Browser-level Target.setAutoAttach: `Some(session)` names where
+    /// attachedToTarget goes (`None` inside is the connection itself).
+    pub(crate) browser_auto_attach: Option<Option<String>>,
     pub preload_scripts: Vec<(String, String)>, // (identifier, source)
     pub(crate) preload_script_pages: HashMap<String, String>,
     pub preload_counter: u32,
@@ -203,6 +211,9 @@ impl CdpContext {
             page_counter: 0,
             browser_context_counter: 0,
             target_session_counter: 0,
+            window_relations: Vec::new(),
+            discover_sessions: HashSet::new(),
+            browser_auto_attach: None,
             preload_scripts: Vec::new(),
             preload_script_pages: HashMap::new(),
             binding_sessions: HashMap::new(),
@@ -277,6 +288,10 @@ impl CdpContext {
         let page_id = format!("page-{}", self.page_counter);
         let mut page = Page::new(page_id.clone(), context);
         page.navigate_blank();
+        // This connection drains the page's cross-window queue (popups.rs).
+        if let Ok(mut links) = page.window_links().lock() {
+            links.host_attached = true;
+        }
         self.pages.push(page);
         self.current_loader_ids
             .insert(page_id.clone(), format!("loader-blank-{page_id}"));

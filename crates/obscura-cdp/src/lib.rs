@@ -4,6 +4,7 @@ pub mod types;
 pub mod domains;
 pub mod cookie_params;
 pub(crate) mod util;
+pub(crate) mod popups;
 
 #[cfg(test)]
 mod partial_document_tests;

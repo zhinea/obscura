@@ -510,6 +510,16 @@ pub struct ObscuraState {
     /// origin: an entry survives realm teardown on a same-origin navigation but
     /// never leaves the tab (issue #678).
     pub session_storage: Option<Arc<OriginStorage>>,
+    /// Links to the opener and to popups (`window.open`). Page-owned.
+    pub window_links: SharedWindowLinks,
+    /// Local files the automation client attached to a file input
+    /// (DOM.setFileInputFiles), by token. Their bytes stay on disk and are read
+    /// in ranges by `op_file_blob_read`; nothing else can add an entry, so page
+    /// script can only ever read files the client chose to give this document.
+    pub file_blobs: HashMap<u32, FileBlobSource>,
+    /// Bytes sent so far by uploads that stream a file from disk, by the id
+    /// the page's XHR chose, so `xhr.upload` can report real progress.
+    pub upload_progress: HashMap<u32, Arc<AtomicU64>>,
     pub indexed_db: Arc<crate::indexed_db::IndexedDbStorage>,
     pub(crate) indexed_db_owner: Option<crate::indexed_db::IndexedDbOwner>,
     pub http_client: Option<Arc<ObscuraHttpClient>>,
@@ -727,6 +737,100 @@ pub struct PendingFrame {
     pub parent_frame_id: u32,
 }
 
+/// A local file backing a `File` object in the page.
+#[derive(Clone, Debug)]
+pub struct FileBlobSource {
+    pub path: std::path::PathBuf,
+    /// Size when the file was attached; reads never go past it.
+    pub size: u64,
+}
+
+/// Largest range one `op_file_blob_read` call returns. A whole-file read of a
+/// large upload is legitimate (the body of one PUT), so this is a ceiling
+/// against absurd sizes rather than a chunk size.
+const MAX_FILE_BLOB_READ: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Another top-level window this page is linked to through `window.open`:
+/// the page that opened it, or a popup it opened. Only what a script may read
+/// across the boundary is mirrored here; the windows live in different
+/// isolates and never share objects.
+#[derive(Clone, Debug, Default)]
+pub struct WindowPeer {
+    /// The peer's current document URL, refreshed by the host.
+    pub url: String,
+    /// The peer's current origin, serialized (`"null"` when opaque).
+    pub origin: String,
+    pub closed: bool,
+}
+
+/// One `window.open` call waiting for the host to build the popup page.
+#[derive(Clone, Debug)]
+pub struct WindowOpenRequest {
+    /// The handle the opener's script already holds for the popup.
+    pub handle: u32,
+    /// Absolute URL, or empty for `about:blank`.
+    pub url: String,
+    pub name: String,
+    /// `noopener`/`noreferrer`: the popup gets no `window.opener` and the
+    /// opener got `null` back.
+    pub noopener: bool,
+    pub noreferrer: bool,
+}
+
+/// One `postMessage` between two top-level windows.
+#[derive(Clone, Debug)]
+pub struct WindowMessage {
+    /// 0 addresses this page's opener; anything else is a popup handle.
+    pub target: u32,
+    pub origin: String,
+    pub target_origin: String,
+    pub data_json: String,
+}
+
+/// Cross-window state of one page. Owned by the Page (it must survive the
+/// runtime being rebuilt on navigation) and shared with every runtime the page
+/// creates. Script only ever queues work here; the host that owns all pages
+/// drains it between event loop turns, the same way frame messages travel.
+#[derive(Debug, Default)]
+pub struct WindowLinks {
+    /// Set on a popup that kept its opener.
+    pub opener: Option<WindowPeer>,
+    /// The popups this page opened, by handle.
+    pub popups: HashMap<u32, WindowPeer>,
+    /// Names given to still-open popups, so `open(url, sameName)` reuses one.
+    pub popup_names: HashMap<String, u32>,
+    pub next_handle: u32,
+    pub opens: Vec<WindowOpenRequest>,
+    pub messages: Vec<WindowMessage>,
+    pub message_bytes: usize,
+    /// Windows script asked to close: 0 is this page itself.
+    pub closes: Vec<u32>,
+    /// Popups whose `location` the opener assigned (handle, absolute URL);
+    /// handle 0 navigates the opener from the popup.
+    pub navigations: Vec<(u32, String)>,
+    /// This page called `window.close()` on itself.
+    pub self_closed: bool,
+    /// Set by a host that drains this queue (the CDP server). Elsewhere
+    /// nothing would ever build the popup, so `window.open` reports it as
+    /// blocked instead of handing out a window that never loads.
+    pub host_attached: bool,
+}
+
+impl WindowLinks {
+    pub fn has_pending(&self) -> bool {
+        !self.opens.is_empty() || !self.messages.is_empty() || !self.closes.is_empty()
+            || !self.navigations.is_empty()
+    }
+}
+
+pub type SharedWindowLinks = Arc<StdMutex<WindowLinks>>;
+
+/// Most popups one page may hold open at a time. A page that opens windows in
+/// a loop would otherwise build an isolate per call.
+fn max_open_popups() -> usize {
+    std::env::var("OBSCURA_MAX_POPUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+}
+
 /// One `postMessage` in flight between two realms.
 pub struct PendingFrameMessage {
     /// Where it is going. 0 is the page's realm.
@@ -790,6 +894,7 @@ impl ObscuraState {
         // own bucket instead of the top document's.
         self.local_storage = parent.local_storage.clone();
         self.session_storage = parent.session_storage.clone();
+        self.window_links = parent.window_links.clone();
         self.indexed_db = parent.indexed_db.clone();
         self.http_client = parent.http_client.clone();
         self.callbacks = parent.callbacks.clone();
@@ -830,6 +935,9 @@ impl ObscuraState {
             cookie_jar: None,
             local_storage: Some(Arc::new(OriginStorage::default())),
             session_storage: Some(Arc::new(OriginStorage::default())),
+            window_links: SharedWindowLinks::default(),
+            file_blobs: HashMap::new(),
+            upload_progress: HashMap::new(),
             indexed_db: Arc::new(crate::indexed_db::IndexedDbStorage::default()),
             indexed_db_owner: None,
             http_client: None,
@@ -2787,6 +2895,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
     if cmd == "performance_time_origin" {
         return shared.borrow().navigation_timing.time_origin.to_string();
     }
+    if cmd == "define_custom_element" {
+        if let Some(dom) = &shared.borrow().dom { dom.define_custom_element(&arg1); }
+        return "true".into();
+    }
     if cmd == "performance_timing" {
         let state = shared.borrow();
         let timing = &state.navigation_timing;
@@ -4636,15 +4748,31 @@ async fn op_fetch_url(
 ) -> Result<String, deno_error::JsErrorBox> {
     // Keep the existing op arity rather than exceeding deno_core's
     // async-op code-generation limit with another positional argument.
-    let (destination, cancel_rid) = match options {
-        FetchOptions::Destination(destination) => (destination, None),
-        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid)),
+    let (destination, cancel_rid, file_body) = match options {
+        FetchOptions::Destination(destination) => (destination, None, None),
+        FetchOptions::Cancelable { cancel_rid, destination } => (destination, Some(cancel_rid), None),
+        FetchOptions::FileBody { cancel_rid, destination, file_token, file_offset, file_length, upload_id } => {
+            let source = state.borrow().borrow::<SharedState>().borrow().file_blobs.get(&file_token).cloned()
+                .ok_or_else(|| deno_error::JsErrorBox::generic("The file is no longer available."))?;
+            let offset = if file_offset.is_finite() && file_offset > 0.0 { file_offset as u64 } else { 0 }
+                .min(source.size);
+            let length = if file_length.is_finite() && file_length > 0.0 { file_length as u64 } else { 0 }
+                .min(source.size - offset);
+            (destination, cancel_rid, Some(FileBodyRequest {
+                path: source.path, offset, length, upload_id, sent: Arc::new(AtomicU64::new(0)),
+            }))
+        }
     };
+    let _upload_guard = file_body.as_ref().filter(|file| file.upload_id != 0).map(|file| {
+        state.borrow().borrow::<SharedState>().borrow_mut()
+            .upload_progress.insert(file.upload_id, file.sent.clone());
+        UploadProgressGuard(state.clone(), file.upload_id)
+    });
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
     let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
-        destination, cancel.clone());
+        destination, cancel.clone(), file_body);
     match cancel {
         Some(cancel) => future.or_cancel(cancel).await
             .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
@@ -4656,13 +4784,58 @@ async fn op_fetch_url(
 #[serde(untagged)]
 enum FetchOptions {
     Destination(String),
+    /// The body is a range of a file attached through DOM.setFileInputFiles,
+    /// sent from disk instead of from a buffer. Listed before `Cancelable`:
+    /// untagged matching takes the first variant whose fields are all present.
+    FileBody {
+        #[serde(default)]
+        cancel_rid: Option<u32>,
+        destination: String,
+        file_token: u32,
+        file_offset: f64,
+        file_length: f64,
+        #[serde(default)]
+        upload_id: u32,
+    },
     Cancelable { cancel_rid: u32, destination: String },
+}
+
+/// A file-backed request body resolved against the page's attached files.
+#[derive(Clone)]
+struct FileBodyRequest {
+    path: std::path::PathBuf,
+    offset: u64,
+    length: u64,
+    upload_id: u32,
+    sent: Arc<AtomicU64>,
+}
+
+/// Removes an upload's progress counter when the request ends, however it ends.
+struct UploadProgressGuard(Rc<RefCell<OpState>>, u32);
+impl Drop for UploadProgressGuard {
+    fn drop(&mut self) {
+        if let Ok(state) = self.0.try_borrow() {
+            if let Some(shared) = state.try_borrow::<SharedState>() {
+                if let Ok(mut shared) = shared.try_borrow_mut() {
+                    shared.upload_progress.remove(&self.1);
+                }
+            }
+        }
+    }
+}
+
+/// Bytes an in-flight file upload has handed to the transport; -1 once the
+/// request is over (or for an unknown id).
+#[op2(fast)]
+fn op_upload_progress(state: &OpState, upload_id: u32) -> f64 {
+    state.borrow::<SharedState>().borrow().upload_progress.get(&upload_id)
+        .map_or(-1.0, |sent| sent.load(AtomicOrdering::Relaxed) as f64)
 }
 
 async fn fetch_url_inner(
     state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
     body: JsBuffer, origin: String, mode: String, credentials: String,
-    destination: String, cancel: Option<Rc<CancelHandle>>,
+    destination: String, cancel: Option<Rc<CancelHandle>>, file_body: Option<FileBodyRequest>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
         "Script" => (ResourceType::Script, "Script"),
@@ -5079,10 +5252,28 @@ async fn fetch_url_inner(
                 cancel,
                 network_guard,
                 resource_type,
+                file_body,
             )
             .await;
         }
     }
+
+    // The plain transport is built without request-body streaming, so a file
+    // body is read into memory here. Only the stealth transport streams it.
+    let body = match &file_body {
+        Some(file) => {
+            use std::io::{Read, Seek, SeekFrom};
+            let unreadable = |error: std::io::Error| deno_error::JsErrorBox::generic(
+                format!("cannot read upload file: {error}"));
+            let mut handle = std::fs::File::open(&file.path).map_err(unreadable)?;
+            handle.seek(SeekFrom::Start(file.offset)).map_err(unreadable)?;
+            let mut bytes = Vec::new();
+            handle.take(file.length).read_to_end(&mut bytes).map_err(unreadable)?;
+            file.sent.store(bytes.len() as u64, AtomicOrdering::Relaxed);
+            bytes
+        }
+        None => body,
+    };
 
     // Follow redirects manually so the SSRF policy applies to every hop.
     // reqwest's auto-follow would bypass validate_fetch_url on the redirect
@@ -5400,10 +5591,15 @@ async fn stealth_fetch_all(
     cancel: Option<Rc<CancelHandle>>,
     network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
+    file_body: Option<FileBodyRequest>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
     let mut current_body = body;
+    // Streamed from disk on every hop that still carries the body.
+    let mut current_file = file_body.map(|file| obscura_net::FileUpload {
+        path: file.path, offset: file.offset, length: file.length, sent: file.sent,
+    });
     // Applied per hop; credential headers are dropped on a cross-origin
     // redirect and body headers on a GET downgrade (#967).
     let mut current_headers = custom_headers.clone();
@@ -5447,11 +5643,14 @@ async fn stealth_fetch_all(
             }
         });
         let r = stealth
-            .send_single_headers_with_context(
+            .send_single_upload_with_context(
                 &current_method,
                 &parsed_current,
                 &req_headers,
-                &current_body,
+                match &current_file {
+                    Some(file) => obscura_net::UploadBody::File(file),
+                    None => obscura_net::UploadBody::Bytes(&current_body),
+                },
                 cookie_context,
                 credentials_allowed,
                 fetch_max_body_bytes().min(64 * 1024 * 1024),
@@ -5518,6 +5717,7 @@ async fn stealth_fetch_all(
         if downgraded_to_get {
             current_method = "GET".to_string();
             current_body.clear();
+            current_file = None;
         }
         // Do not forward credentials to a different origin (#967).
         let crosses_origin = parsed_current.origin() != next_url.origin();
@@ -7470,6 +7670,162 @@ fn op_post_frame_message(
     true
 }
 
+/// Reads `length` bytes at `offset` of a file the client attached to a file
+/// input. The range is clamped to the size recorded at attach time.
+#[op2]
+#[buffer]
+fn op_file_blob_read(
+    state: &OpState,
+    token: u32,
+    offset: f64,
+    length: f64,
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    use std::io::{Read, Seek, SeekFrom};
+    let source = state.borrow::<SharedState>().borrow().file_blobs.get(&token).cloned()
+        .ok_or_else(|| deno_error::JsErrorBox::new("NotFoundError", "The file is no longer available."))?;
+    let offset = if offset.is_finite() && offset > 0.0 { offset as u64 } else { 0 }.min(source.size);
+    let length = if length.is_finite() && length > 0.0 { length as u64 } else { 0 }
+        .min(source.size - offset)
+        .min(MAX_FILE_BLOB_READ);
+    if length == 0 { return Ok(Vec::new()); }
+    let unreadable = |error: std::io::Error| deno_error::JsErrorBox::new(
+        "NotReadableError", format!("The file could not be read: {error}"));
+    let mut file = std::fs::File::open(&source.path).map_err(unreadable)?;
+    file.seek(SeekFrom::Start(offset)).map_err(unreadable)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(length as usize).map_err(|_| deno_error::JsErrorBox::new(
+        "NotReadableError", "The file range is too large to read."))?;
+    file.take(length).read_to_end(&mut bytes).map_err(unreadable)?;
+    Ok(bytes)
+}
+
+fn window_links(state: &OpState) -> SharedWindowLinks {
+    state.borrow::<SharedState>().borrow().window_links.clone()
+}
+
+/// `window.open`: reserves a handle for the popup and queues its creation.
+/// Returns 0 when the page already holds too many popups (the caller then
+/// reports the popup as blocked, like a browser's popup blocker).
+#[op2(fast)]
+fn op_window_open(
+    state: &OpState,
+    #[string] url: &str,
+    #[string] name: &str,
+    noopener: bool,
+    noreferrer: bool,
+) -> u32 {
+    let links = window_links(state);
+    let Ok(mut links) = links.lock() else { return 0; };
+    if !links.host_attached { return 0; }
+    let open = links.popups.values().filter(|peer| !peer.closed).count() + links.opens.len();
+    if open >= max_open_popups() {
+        tracing::warn!("window.open refused: {open} popups already open");
+        return 0;
+    }
+    if !name.is_empty() && !noopener {
+        if let Some(handle) = links.popup_names.get(name).copied() {
+            if links.popups.get(&handle).is_some_and(|peer| !peer.closed) {
+                if !url.is_empty() { links.navigations.push((handle, url.to_string())); }
+                return handle;
+            }
+        }
+    }
+    links.next_handle = links.next_handle.wrapping_add(1).max(1);
+    let handle = links.next_handle;
+    if !noopener {
+        // Until the popup's first document commits it is an about:blank that
+        // inherits nothing readable; the host fills the real URL in.
+        links.popups.insert(handle, WindowPeer {
+            url: "about:blank".into(), origin: "null".into(), closed: false });
+        if !name.is_empty() { links.popup_names.insert(name.to_string(), handle); }
+    }
+    links.opens.push(WindowOpenRequest {
+        handle,
+        url: url.to_string(),
+        name: name.to_string(),
+        noopener,
+        noreferrer,
+    });
+    handle
+}
+
+/// What script may read of a linked window. `target` 0 is the opener.
+/// field 0: "" no such window, "1" closed, "0" open. 1: href. 2: origin.
+#[op2]
+#[string]
+fn op_window_peer(state: &OpState, target: u32, field: u32) -> String {
+    let links = window_links(state);
+    let Ok(links) = links.lock() else { return String::new(); };
+    let peer = if target == 0 { links.opener.as_ref() } else { links.popups.get(&target) };
+    let Some(peer) = peer else { return String::new(); };
+    match field {
+        0 => if peer.closed { "1".into() } else { "0".into() },
+        1 => peer.url.clone(),
+        2 => peer.origin.clone(),
+        _ => String::new(),
+    }
+}
+
+/// `postMessage` to the opener (target 0) or to a popup. Capped like the
+/// frame message queue, for the same reason.
+#[op2(fast)]
+fn op_window_post(
+    scope: &mut v8::PinScope,
+    state: &OpState,
+    target: u32,
+    #[string] target_origin: &str,
+    #[string] data_json: &str,
+) -> bool {
+    let source = realm_state(scope, state);
+    let origin = {
+        let source = source.borrow();
+        source.inherited_origin.clone().unwrap_or_else(|| {
+            url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| "null".to_string())
+        })
+    };
+    let links = window_links(state);
+    let Ok(mut links) = links.lock() else { return false; };
+    let known = if target == 0 { links.opener.as_ref() } else { links.popups.get(&target) };
+    if known.is_none_or(|peer| peer.closed) { return false; }
+    if links.messages.len() >= frame_message_queue_entry_limit()
+        || links.message_bytes.saturating_add(data_json.len()) > frame_message_queue_byte_limit()
+    {
+        tracing::warn!("dropping a window postMessage: {} already queued", links.messages.len());
+        return true;
+    }
+    links.message_bytes = links.message_bytes.saturating_add(data_json.len());
+    links.messages.push(WindowMessage {
+        target,
+        origin,
+        target_origin: target_origin.to_string(),
+        data_json: data_json.to_string(),
+    });
+    true
+}
+
+/// action 0: close `target` (0 closes this window itself, which a browser
+/// only honours for a window script opened; the host enforces that).
+/// action 1: navigate `target` to `url`. action 2: drop the opener link
+/// (`window.opener = null`).
+#[op2(fast)]
+fn op_window_control(state: &OpState, target: u32, action: u32, #[string] url: &str) {
+    let links = window_links(state);
+    let Ok(mut links) = links.lock() else { return; };
+    match action {
+        0 => {
+            if target == 0 { links.self_closed = true; }
+            if links.closes.len() < 64 && !links.closes.contains(&target) { links.closes.push(target); }
+        }
+        1 => {
+            let known = if target == 0 { links.opener.is_some() } else { links.popups.contains_key(&target) };
+            if known && links.navigations.len() < 64 { links.navigations.push((target, url.to_string())); }
+        }
+        2 => { links.opener = None; }
+        _ => {}
+    }
+}
+
 /// Resolves after `millis`, as the timer source for child frame realms.
 ///
 /// deno_core's own timer queue is not usable from a frame: `op_timer_queue`
@@ -8475,6 +8831,358 @@ fn random_bytes(len: u32) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     Ok(buf)
 }
 
+// ---- Public-key WebCrypto: ECDSA (P-256, P-384) and Ed25519, on ring ----
+//
+// Key material is handed to the JS shim in one fixed layout per key type and
+// stays inside its private key store: a private key is `scalar || public`
+// (ECDSA: 32+65 or 48+97 bytes, the public part an uncompressed point;
+// Ed25519: 32-byte seed + 32-byte public key), a public key is just the public
+// part. PKCS#8 and SPKI are built and parsed here, because ring only reads
+// them. ECDH, X25519 and RSA key generation are not offered: ring has no
+// reusable agreement keys and cannot generate RSA keys.
+
+struct AsymCurve {
+    scalar_len: usize,
+    public_len: usize,
+    /// DER of the AlgorithmIdentifier content (after its SEQUENCE header).
+    algorithm_id: &'static [u8],
+}
+
+const OID_EC_PUBLIC_KEY: &[u8] = &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+const CURVE_P256: AsymCurve = AsymCurve {
+    scalar_len: 32,
+    public_len: 65,
+    algorithm_id: &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+};
+const CURVE_P384: AsymCurve = AsymCurve {
+    scalar_len: 48,
+    public_len: 97,
+    algorithm_id: &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+        0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22],
+};
+const CURVE_ED25519: AsymCurve = AsymCurve {
+    scalar_len: 32,
+    public_len: 32,
+    algorithm_id: &[0x06, 0x03, 0x2b, 0x65, 0x70],
+};
+
+fn asym_curve(name: &str) -> Result<&'static AsymCurve, deno_error::JsErrorBox> {
+    match name {
+        "P-256" => Ok(&CURVE_P256),
+        "P-384" => Ok(&CURVE_P384),
+        "Ed25519" => Ok(&CURVE_ED25519),
+        _ => Err(deno_error::JsErrorBox::new("NotSupportedError", format!("Unsupported curve: {name}"))),
+    }
+}
+
+fn data_err(message: &str) -> deno_error::JsErrorBox {
+    deno_error::JsErrorBox::new("DataError", message.to_string())
+}
+
+/// One DER element: (tag, content, rest). Definite lengths only.
+fn der_read(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (first as usize, rest)
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > 3 || rest.len() < count { return None; }
+        let len = rest[..count].iter().fold(0usize, |acc, byte| (acc << 8) | *byte as usize);
+        (len, &rest[count..])
+    };
+    if rest.len() < len { return None; }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+fn der_write(tag: u8, content: &[u8], out: &mut Vec<u8>) {
+    out.push(tag);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.extend_from_slice(&[0x81, len as u8]);
+    } else {
+        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+    }
+    out.extend_from_slice(content);
+}
+
+fn der_sequence(parts: &[&[u8]]) -> Vec<u8> {
+    let content: Vec<u8> = parts.concat();
+    let mut out = Vec::with_capacity(content.len() + 4);
+    der_write(0x30, &content, &mut out);
+    out
+}
+
+fn ecdsa_signing_alg(curve: &str, hash: &str)
+    -> Result<&'static ring::signature::EcdsaSigningAlgorithm, deno_error::JsErrorBox> {
+    match (curve, hash) {
+        ("P-256", "SHA-256") => Ok(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING),
+        ("P-384", "SHA-384") => Ok(&ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING),
+        _ => Err(deno_error::JsErrorBox::new("NotSupportedError",
+            format!("ECDSA signing with {curve} and {hash} is not supported"))),
+    }
+}
+
+/// The signing algorithm ring ties to a curve, used only to validate keys.
+fn ecdsa_curve_alg(curve: &str) -> Result<&'static ring::signature::EcdsaSigningAlgorithm, deno_error::JsErrorBox> {
+    match curve {
+        "P-256" => Ok(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING),
+        "P-384" => Ok(&ring::signature::ECDSA_P384_SHA384_FIXED_SIGNING),
+        _ => Err(deno_error::JsErrorBox::new("NotSupportedError", format!("Unsupported curve: {curve}"))),
+    }
+}
+
+/// Checks that `scalar || public` is a consistent key pair on the curve.
+fn asym_validate_private(curve: &str, spec: &AsymCurve, key: &[u8]) -> Result<(), deno_error::JsErrorBox> {
+    if key.len() != spec.scalar_len + spec.public_len {
+        return Err(data_err("Invalid private key length"));
+    }
+    let (scalar, public) = key.split_at(spec.scalar_len);
+    if curve == "Ed25519" {
+        ring::signature::Ed25519KeyPair::from_seed_and_public_key(scalar, public)
+            .map(|_| ()).map_err(|_| data_err("Invalid Ed25519 key"))
+    } else {
+        let rng = ring::rand::SystemRandom::new();
+        ring::signature::EcdsaKeyPair::from_private_key_and_public_key(ecdsa_curve_alg(curve)?, scalar, public, &rng)
+            .map(|_| ()).map_err(|_| data_err("Invalid EC key"))
+    }
+}
+
+/// Generates a key pair; returns `scalar || public`.
+#[op2]
+#[buffer]
+fn op_subtle_ec_generate(#[string] curve: &str) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    use ring::signature::KeyPair;
+    let spec = asym_curve(curve)?;
+    let rng = ring::rand::SystemRandom::new();
+    let failed = || crypto_err("Key generation failed");
+    if curve == "Ed25519" {
+        let seed = random_bytes(32)?;
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| failed())?;
+        let mut out = seed;
+        out.extend_from_slice(pair.public_key().as_ref());
+        return Ok(out);
+    }
+    let alg = ecdsa_curve_alg(curve)?;
+    let document = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).map_err(|_| failed())?;
+    let key = asym_from_pkcs8(curve, spec, document.as_ref())?;
+    Ok(key)
+}
+
+/// Extracts `scalar || public` from a PKCS#8 PrivateKeyInfo.
+fn asym_from_pkcs8(curve: &str, spec: &AsymCurve, der: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let bad = || data_err("Invalid PKCS#8 key");
+    let (tag, body, _) = der_read(der).ok_or_else(bad)?;
+    if tag != 0x30 { return Err(bad()); }
+    let (tag, _version, rest) = der_read(body).ok_or_else(bad)?;
+    if tag != 0x02 { return Err(bad()); }
+    let (tag, algorithm, rest) = der_read(rest).ok_or_else(bad)?;
+    if tag != 0x30 || algorithm != spec.algorithm_id {
+        return Err(data_err("The key's algorithm or curve does not match"));
+    }
+    let (tag, private_key, rest) = der_read(rest).ok_or_else(bad)?;
+    if tag != 0x04 { return Err(bad()); }
+    let mut out;
+    if curve == "Ed25519" {
+        // CurvePrivateKey ::= OCTET STRING, optionally followed by [1] public.
+        let (tag, seed, _) = der_read(private_key).ok_or_else(bad)?;
+        if tag != 0x04 || seed.len() != 32 { return Err(bad()); }
+        let pair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| bad())?;
+        use ring::signature::KeyPair;
+        out = seed.to_vec();
+        out.extend_from_slice(pair.public_key().as_ref());
+        let _ = rest;
+    } else {
+        // ECPrivateKey ::= SEQUENCE { version, privateKey, [0] params?, [1] publicKey? }
+        let (tag, ec, _) = der_read(private_key).ok_or_else(bad)?;
+        if tag != 0x30 { return Err(bad()); }
+        let (tag, _version, rest) = der_read(ec).ok_or_else(bad)?;
+        if tag != 0x02 { return Err(bad()); }
+        let (tag, scalar, mut rest) = der_read(rest).ok_or_else(bad)?;
+        if tag != 0x04 || scalar.len() != spec.scalar_len { return Err(bad()); }
+        let mut public = None;
+        while !rest.is_empty() {
+            let (tag, content, next) = der_read(rest).ok_or_else(bad)?;
+            if tag == 0xa1 {
+                let (tag, bits, _) = der_read(content).ok_or_else(bad)?;
+                if tag != 0x03 || bits.first() != Some(&0) { return Err(bad()); }
+                public = Some(&bits[1..]);
+            }
+            rest = next;
+        }
+        // Without the public point the key cannot be completed here (ring
+        // exposes no scalar multiplication).
+        let public = public.ok_or_else(|| data_err("PKCS#8 EC keys without the public key are not supported"))?;
+        out = scalar.to_vec();
+        out.extend_from_slice(public);
+    }
+    asym_validate_private(curve, spec, &out)?;
+    Ok(out)
+}
+
+fn asym_to_pkcs8(curve: &str, spec: &AsymCurve, key: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    if key.len() != spec.scalar_len + spec.public_len { return Err(data_err("Invalid private key length")); }
+    let (scalar, public) = key.split_at(spec.scalar_len);
+    let mut algorithm = Vec::new();
+    der_write(0x30, spec.algorithm_id, &mut algorithm);
+    let mut inner = Vec::new();
+    if curve == "Ed25519" {
+        der_write(0x04, scalar, &mut inner);
+    } else {
+        let mut scalar_der = Vec::new();
+        der_write(0x04, scalar, &mut scalar_der);
+        let mut bits = vec![0u8];
+        bits.extend_from_slice(public);
+        let mut bit_string = Vec::new();
+        der_write(0x03, &bits, &mut bit_string);
+        let mut tagged = Vec::new();
+        der_write(0xa1, &bit_string, &mut tagged);
+        inner = der_sequence(&[&[0x02u8, 0x01, 0x01][..], &scalar_der[..], &tagged[..]]);
+    }
+    let mut private_key = Vec::new();
+    der_write(0x04, &inner, &mut private_key);
+    Ok(der_sequence(&[&[0x02u8, 0x01, 0x00][..], &algorithm[..], &private_key[..]]))
+}
+
+fn asym_from_spki(spec: &AsymCurve, der: &[u8]) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let bad = || data_err("Invalid SPKI key");
+    let (tag, body, _) = der_read(der).ok_or_else(bad)?;
+    if tag != 0x30 { return Err(bad()); }
+    let (tag, algorithm, rest) = der_read(body).ok_or_else(bad)?;
+    if tag != 0x30 || algorithm != spec.algorithm_id {
+        return Err(data_err("The key's algorithm or curve does not match"));
+    }
+    let (tag, bits, _) = der_read(rest).ok_or_else(bad)?;
+    if tag != 0x03 || bits.first() != Some(&0) || bits.len() != spec.public_len + 1 { return Err(bad()); }
+    asym_check_public(spec, &bits[1..])?;
+    Ok(bits[1..].to_vec())
+}
+
+fn asym_check_public(spec: &AsymCurve, public: &[u8]) -> Result<(), deno_error::JsErrorBox> {
+    if public.len() != spec.public_len { return Err(data_err("Invalid public key length")); }
+    // EC points must be uncompressed; whether the point is on the curve is
+    // checked by ring when the key is used.
+    if spec.algorithm_id.starts_with(OID_EC_PUBLIC_KEY) && public[0] != 0x04 {
+        return Err(data_err("Only uncompressed EC points are supported"));
+    }
+    Ok(())
+}
+
+/// Key format conversions. `operation`:
+/// `pkcs8-import` (DER -> scalar||public), `pkcs8-export` (the reverse),
+/// `spki-import` (DER -> public), `spki-export`, `private-check`
+/// (scalar||public -> the same, validated), `public-check`.
+#[op2]
+#[buffer]
+fn op_subtle_ec_convert(
+    #[string] curve: &str,
+    #[string] operation: &str,
+    #[buffer] input: &[u8],
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let spec = asym_curve(curve)?;
+    match operation {
+        "pkcs8-import" => asym_from_pkcs8(curve, spec, input),
+        "pkcs8-export" => asym_to_pkcs8(curve, spec, input),
+        "spki-import" => asym_from_spki(spec, input),
+        "spki-export" => {
+            asym_check_public(spec, input)?;
+            let mut algorithm = Vec::new();
+            der_write(0x30, spec.algorithm_id, &mut algorithm);
+            let mut bits = vec![0u8];
+            bits.extend_from_slice(input);
+            let mut bit_string = Vec::new();
+            der_write(0x03, &bits, &mut bit_string);
+            Ok(der_sequence(&[&algorithm[..], &bit_string[..]]))
+        }
+        "private-check" => { asym_validate_private(curve, spec, input)?; Ok(input.to_vec()) }
+        "public-check" => { asym_check_public(spec, input)?; Ok(input.to_vec()) }
+        _ => Err(crypto_err("Unknown key conversion")),
+    }
+}
+
+/// Signs with a private key (`scalar || public`). ECDSA signatures are the
+/// fixed-width `r || s` WebCrypto uses.
+#[op2]
+#[buffer]
+fn op_subtle_ec_sign(
+    #[string] curve: &str,
+    #[string] hash: &str,
+    #[buffer] key: &[u8],
+    #[buffer] data: &[u8],
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    let spec = asym_curve(curve)?;
+    if key.len() != spec.scalar_len + spec.public_len { return Err(crypto_err("Invalid private key")); }
+    let (scalar, public) = key.split_at(spec.scalar_len);
+    if curve == "Ed25519" {
+        let pair = ring::signature::Ed25519KeyPair::from_seed_and_public_key(scalar, public)
+            .map_err(|_| crypto_err("Invalid Ed25519 key"))?;
+        return Ok(pair.sign(data).as_ref().to_vec());
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let pair = ring::signature::EcdsaKeyPair::from_private_key_and_public_key(
+        ecdsa_signing_alg(curve, hash)?, scalar, public, &rng)
+        .map_err(|_| crypto_err("Invalid EC key"))?;
+    pair.sign(&rng, data).map(|signature| signature.as_ref().to_vec())
+        .map_err(|_| crypto_err("Signing failed"))
+}
+
+#[op2(fast)]
+fn op_subtle_ec_verify(
+    #[string] curve: &str,
+    #[string] hash: &str,
+    #[buffer] public: &[u8],
+    #[buffer] signature: &[u8],
+    #[buffer] data: &[u8],
+) -> Result<bool, deno_error::JsErrorBox> {
+    let alg: &dyn ring::signature::VerificationAlgorithm = match (curve, hash) {
+        ("Ed25519", _) => &ring::signature::ED25519,
+        ("P-256", "SHA-256") => &ring::signature::ECDSA_P256_SHA256_FIXED,
+        ("P-384", "SHA-384") => &ring::signature::ECDSA_P384_SHA384_FIXED,
+        _ => return Err(deno_error::JsErrorBox::new("NotSupportedError",
+            format!("Verification with {curve} and {hash} is not supported"))),
+    };
+    Ok(ring::signature::UnparsedPublicKey::new(alg, public).verify(data, signature).is_ok())
+}
+
+/// Largest output one (de)compression call may produce. Guards against a
+/// small input that inflates without bound.
+const MAX_COMPRESSION_OUTPUT: u64 = 256 * 1024 * 1024;
+
+/// CompressionStream / DecompressionStream codec. `format`: 0 gzip, 1 deflate
+/// (zlib), 2 deflate-raw.
+#[op2]
+#[buffer]
+fn op_compression(
+    format: u32,
+    decompress: bool,
+    #[buffer] input: &[u8],
+) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    use std::io::{Read, Write};
+    let failed = |error: std::io::Error| deno_error::JsErrorBox::type_error(error.to_string());
+    if decompress {
+        let mut out = Vec::new();
+        let read = match format {
+            0 => flate2::read::GzDecoder::new(input).take(MAX_COMPRESSION_OUTPUT + 1).read_to_end(&mut out),
+            1 => flate2::read::ZlibDecoder::new(input).take(MAX_COMPRESSION_OUTPUT + 1).read_to_end(&mut out),
+            _ => flate2::read::DeflateDecoder::new(input).take(MAX_COMPRESSION_OUTPUT + 1).read_to_end(&mut out),
+        };
+        read.map_err(failed)?;
+        if out.len() as u64 > MAX_COMPRESSION_OUTPUT {
+            return Err(deno_error::JsErrorBox::type_error("Decompressed data is too large"));
+        }
+        return Ok(out);
+    }
+    let level = flate2::Compression::default();
+    match format {
+        0 => { let mut e = flate2::write::GzEncoder::new(Vec::new(), level); e.write_all(input).map_err(failed)?; e.finish().map_err(failed) }
+        1 => { let mut e = flate2::write::ZlibEncoder::new(Vec::new(), level); e.write_all(input).map_err(failed)?; e.finish().map_err(failed) }
+        _ => { let mut e = flate2::write::DeflateEncoder::new(Vec::new(), level); e.write_all(input).map_err(failed)?; e.finish().map_err(failed) }
+    }
+}
+
 /// Fill `len` bytes from the OS CSPRNG. Backs `crypto.getRandomValues`,
 /// `crypto.randomUUID`, and `generateKey`, replacing the old Math.random shim
 /// (which was neither uniform across typed-array widths nor cryptographically
@@ -9075,6 +9783,12 @@ pub fn build_extension() -> Extension {
         op_document_realm_member(),
         op_register_document_realm(),
         op_post_frame_message(),
+        op_file_blob_read(),
+        op_upload_progress(),
+        op_window_open(),
+        op_window_peer(),
+        op_window_post(),
+        op_window_control(),
         op_sleep(),
         op_async_runtime_available(),
         op_posted_task(),
@@ -9090,6 +9804,11 @@ pub fn build_extension() -> Extension {
         op_subtle_jwk_parse(),
         op_subtle_pbkdf2(),
         op_subtle_hkdf(),
+        op_subtle_ec_generate(),
+        op_subtle_ec_sign(),
+        op_subtle_ec_verify(),
+        op_subtle_ec_convert(),
+        op_compression(),
         op_random_bytes(),
         op_url_parse(),
         op_url_set(),

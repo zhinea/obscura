@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(obscura_external_bootstrap)");
     println!("cargo:rerun-if-changed=js/bootstrap.js");
     println!("cargo:rerun-if-changed=js/indexed_db.js");
+    println!("cargo:rerun-if-changed=js/platform_ext.js");
     println!("cargo:rerun-if-changed=build.rs");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
@@ -16,7 +17,8 @@ fn main() {
     let is_cross = target != host;
 
     let bootstrap_source = include_str!("js/bootstrap.js")
-        .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"));
+        .replace("/* INDEXED_DB */", include_str!("js/indexed_db.js"))
+        .replace("/* PLATFORM_EXT */", include_str!("js/platform_ext.js"));
     let bootstrap_js = bootstrap_source.as_str();
 
     if is_cross {

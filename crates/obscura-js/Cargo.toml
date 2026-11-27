@@ -53,4 +53,10 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hkdf = "0.12"
 # CSPRNG for getRandomValues / randomUUID (replaces Math.random).
 getrandom = "0.2"
+# Public-key WebCrypto (ECDSA P-256/P-384, Ed25519). Already compiled into
+# every build as the rustls crypto provider, so this adds no crate to the tree.
+ring = "0.17"
+# CompressionStream / DecompressionStream. Already in the tree through the
+# HTTP stack; pure-Rust backend.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 obscura-render = { workspace = true, optional = true }

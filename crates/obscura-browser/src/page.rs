@@ -268,6 +268,13 @@ pub struct Page {
     /// switching, but a session entry must survive both while never leaving the
     /// tab (issue #678).
     session_storage: Arc<OriginStorage>,
+    /// Links to the window that opened this page and to the popups it opened
+    /// (`window.open`). Page-owned for the same reason as `session_storage`:
+    /// `window.opener` must survive the popup's own navigations.
+    window_links: obscura_js::ops::SharedWindowLinks,
+    /// The document that asked for this popup, used once as the initiator of
+    /// the popup's first navigation (referrer, fetch metadata).
+    popup_initiator: Option<Url>,
     pub title: String,
     /// Source document URL for the current document. This is deliberately
     /// separate from `url`: direct automation navigations have no referrer,
@@ -1144,6 +1151,8 @@ impl Page {
             http_client,
             context,
             session_storage: Arc::new(OriginStorage::default()),
+            window_links: Default::default(),
+            popup_initiator: None,
             title: String::new(),
             referrer: String::new(),
             viewport: (1280.0, 720.0),
@@ -2161,6 +2170,7 @@ impl Page {
         rt.set_local_storage(self.context.local_storage.clone());
         rt.set_indexed_db(self.context.indexed_db.clone());
         rt.set_session_storage(self.session_storage.clone());
+        rt.set_window_links(self.window_links.clone());
         rt.set_http_client(self.http_client.clone());
         rt.set_callbacks(self.callbacks.clone());
         rt.set_blocked_urls(self.blocked_url_patterns.clone());
@@ -5332,6 +5342,110 @@ impl Page {
         self.context.indexed_db.has_pending_notifications()
     }
 
+    /// Makes a local file readable by the current document as a file-backed
+    /// `File`; returns its token and size. Callers gate this on
+    /// `allow_file_access`, as DOM.setFileInputFiles does.
+    pub fn register_file_blob(&mut self, path: &std::path::Path) -> std::io::Result<(u32, u64)> {
+        if self.js.is_none() {
+            self.resume_js();
+        }
+        match self.js.as_ref() {
+            Some(js) => js.register_file_blob(path),
+            None => Err(std::io::Error::new(std::io::ErrorKind::Other, "page has no document")),
+        }
+    }
+
+    /// Cross-window state (`window.open`, `window.opener`), drained by whoever
+    /// owns all the pages of a browser.
+    pub fn window_links(&self) -> &obscura_js::ops::SharedWindowLinks {
+        &self.window_links
+    }
+
+    /// The serialized origin of the current document (`"null"` when opaque).
+    pub fn origin_string(&self) -> String {
+        self.url
+            .as_ref()
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string())
+    }
+
+    /// Makes a freshly created page the popup of `opener`: same browsing
+    /// identity (the CDP overrides are page-owned and would otherwise be lost
+    /// in the popup, which a sign-in page notices), and optionally the opener
+    /// link and the navigation initiator.
+    pub fn adopt_opener(&mut self, opener: &Page, keep_opener: bool, send_referrer: bool) {
+        self.identity = opener.identity.clone();
+        self.wire_identity_baseline = opener.wire_identity_baseline.clone();
+        self.locale_override = opener.locale_override.clone();
+        self.viewport = opener.viewport;
+        self.screen_size_override = opener.screen_size_override;
+        self.screen_metrics_emulated = opener.screen_metrics_emulated;
+        self.reduced_motion = opener.reduced_motion;
+        self.dark_color_scheme = opener.dark_color_scheme;
+        self.device_scale_factor = opener.device_scale_factor;
+        self.blocked_url_patterns = opener.blocked_url_patterns.clone();
+        #[cfg(feature = "stealth")]
+        {
+            // One stealth transport, so both windows present the same TLS and
+            // header identity and share its connection pool.
+            self.stealth_client = opener.stealth_client.clone();
+        }
+        self.popup_initiator = if send_referrer { opener.url.clone() } else { None };
+        if keep_opener {
+            if let Ok(mut links) = self.window_links.lock() {
+                links.opener = Some(obscura_js::ops::WindowPeer {
+                    url: opener.url_string(),
+                    origin: opener.origin_string(),
+                    closed: false,
+                });
+            }
+        }
+        // The page was created with an about:blank runtime that predates the
+        // identity above; drop it so the next use rebuilds it.
+        if self.js.is_some() {
+            self.suspend_js();
+        }
+    }
+
+    /// Dispatches a `message` event that another top-level window posted to
+    /// this one. `source` is the handle this page knows the sender by: 0 for
+    /// its opener, otherwise one of its popups.
+    pub fn deliver_window_message(
+        &mut self,
+        source: u32,
+        message: &obscura_js::ops::WindowMessage,
+    ) -> bool {
+        if self.js.is_none() {
+            self.resume_js();
+        }
+        let Some(js) = self.js.as_mut() else { return false };
+        let script = format!(
+            "globalThis.__obscura_deliverWindowMessage({}, {}, {source}, {});",
+            serde_json::to_string(&message.data_json).unwrap_or_default(),
+            serde_json::to_string(&message.origin).unwrap_or_default(),
+            serde_json::to_string(&message.target_origin).unwrap_or_default(),
+        );
+        match js.execute_script("<window-message>", &script) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::debug!("window message delivery failed: {error}");
+                false
+            }
+        }
+    }
+
+    /// Queues a navigation of this page asked for by another window
+    /// (`popup.location = url`). It then travels the page-initiated path.
+    pub fn request_navigation_from_peer(&mut self, url: &str) -> bool {
+        if self.js.is_none() {
+            self.resume_js();
+        }
+        match self.js.as_ref() {
+            Some(js) => { js.queue_navigation(url); true }
+            None => false,
+        }
+    }
+
     pub fn release_object_group(&mut self) {
         if let Some(js) = &mut self.js {
             js.release_object_group();
@@ -5513,7 +5627,9 @@ impl Page {
         body: &str,
     ) -> Result<(), PageError> {
         self.sync_history_updates();
-        let initiator = self.url.clone();
+        // A popup's first document is requested by its opener, not by the
+        // about:blank the popup starts on.
+        let initiator = self.popup_initiator.take().or_else(|| self.url.clone());
         let source_url = initiator.as_ref().and_then(|source| {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();
