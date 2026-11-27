@@ -9873,6 +9873,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     xhr._uploadPending = uploadTotal > 0 ? uploadTotal : 0;
     if (xhr._uploadPending) _xhrFireProgress(xhr.upload, 'loadstart', 0, uploadTotal);
     let progressTimer = 0, lastSent = 0;
+    let responseStatus = -1;
     if (streamed) {
       progressTimer = setInterval(() => {
         const sent = __obscuraCore.ops.op_upload_progress(uploadId);
@@ -9902,6 +9903,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       credentials: this.withCredentials ? 'include' : 'same-origin',
     }, 'XHR').then(async (resp) => {
       if (xhr._aborted) return;
+      responseStatus = resp.status;
       finishUpload('load');
 
       xhr.status = resp.status;
@@ -9961,6 +9963,16 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       xhr._fireEvent('loadend');
     }).catch((err) => {
       if (xhr._aborted) return;
+      if (responseStatus !== -1 && !(err && err.__aborted)) {
+        // The host logs why a request never got a response. This is the other
+        // case: it did, and reading or handling the response failed.
+        let target = '';
+        try { const parsed = new URL(url); target = parsed.origin + parsed.pathname; } catch (_) {}
+        try {
+          __obscuraCore.ops.op_request_failure_note(method + ' ' + target + ': failed after the response headers (status '
+            + responseStatus + '): ' + String((err && (err.stack || err.message)) || err).slice(0, 400));
+        } catch (_) {}
+      }
       xhr.status = 0;
       xhr.readyState = 4;
       xhr._fireEvent('readystatechange');
@@ -14305,10 +14317,20 @@ let _recordResourceTiming = null;
           try { perf.onresourcetimingbufferfull(new Event('resourcetimingbufferfull')); } catch (_) {}
         }
       }
-      if (buffers.resource.length >= resourceLimit) return;
     }
     const entry = Object.create(PerformanceResourceTiming.prototype);
     entryState.set(entry, resourceData(tuple[0], tuple[1], tuple[2], tuple[3], tuple[4], tuple[5]));
+    if (buffers.resource.length >= resourceLimit) {
+      // A full buffer stops the timeline from growing; observers still get
+      // every entry.
+      let notify = false;
+      for (const observer of observers) {
+        const observerData = observerState.get(observer);
+        if (observerData.types.has('resource')) { observerData.records.push(entry); notify = true; }
+      }
+      if (notify) queueDelivery();
+      return;
+    }
     record(entry);
   }
   function resourceObserved() {

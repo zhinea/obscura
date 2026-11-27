@@ -686,7 +686,7 @@ impl StealthHttpClient {
         max_body_bytes: usize,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         self.send_single_upload_with_context(method, url, headers, UploadBody::Bytes(body),
-            cookie_context, store_cookies, max_body_bytes).await
+            cookie_context, store_cookies, max_body_bytes, None).await
     }
 
     /// Same as `send_single_headers_with_context`, with a request body that
@@ -701,6 +701,7 @@ impl StealthHttpClient {
         cookie_context: Option<SameSiteContext>,
         store_cookies: bool,
         max_body_bytes: usize,
+        script: Option<ScriptRequest<'_>>,
     ) -> Result<StealthResponseHeaders, ObscuraNetError> {
         if is_tracker_blocked(url, self.block_trackers) {
             tracing::debug!("Blocked tracker: {}", url);
@@ -715,6 +716,39 @@ impl StealthHttpClient {
             .parse::<wreq::Method>()
             .map_err(|e| ObscuraNetError::Network(format!("invalid method '{}': {}", method, e)))?;
         let mut req = self.client.request(req_method, url.as_str());
+
+        // A request made by page script is not a navigation. Without these the
+        // transport's defaults describe every fetch()/XHR as a top-level
+        // document load (`sec-fetch-mode: navigate`, `sec-fetch-dest:
+        // document`, `sec-fetch-site: none`, the navigation Accept), which no
+        // browser sends together with an Origin header and which servers that
+        // apply a fetch-metadata policy can refuse.
+        if let Some(script) = &script {
+            let supplied = |name: &str| headers.keys().any(|key| key.eq_ignore_ascii_case(name));
+            let site = match script.document {
+                Some(document) if document.origin() == url.origin() => "same-origin",
+                Some(document) if crate::cookies::same_site(document, url) => "same-site",
+                Some(_) => "cross-site",
+                None => "none",
+            };
+            let site = if script.redirect_tainted && site == "same-origin" { "same-site" } else { site };
+            req = req
+                .header("sec-fetch-site", site)
+                .header("sec-fetch-mode", match script.mode {
+                    "no-cors" => "no-cors",
+                    "same-origin" => "same-origin",
+                    "navigate" => "navigate",
+                    _ => "cors",
+                })
+                .header("sec-fetch-dest", "empty")
+                .header("priority", "u=1, i");
+            if !supplied("accept") {
+                req = req.header("accept", "*/*");
+            }
+            if let Some(referer) = request_referrer(script.document, url) {
+                req = req.header("referer", referer);
+            }
+        }
 
         if let Some(context) = cookie_context {
             let cookie_header = self.cookie_jar.get_cookie_header_in_context(url, context);
@@ -797,6 +831,18 @@ impl StealthHttpClient {
     pub fn is_network_idle(&self) -> bool {
         self.active_requests() == 0
     }
+}
+
+/// What makes a request one that page script issued (fetch, XHR, a CORS
+/// preflight), for its fetch metadata and Referer.
+#[derive(Clone, Copy)]
+pub struct ScriptRequest<'a> {
+    /// The request mode: "cors", "no-cors" or "same-origin".
+    pub mode: &'a str,
+    /// The document that issued the request.
+    pub document: Option<&'a Url>,
+    /// A redirect already left the document's origin.
+    pub redirect_tainted: bool,
 }
 
 /// A request body for `send_single_upload_with_context`.

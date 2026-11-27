@@ -4576,7 +4576,12 @@ fn parse_cors_header_list<'a>(
         let value = value.to_str().ok()?;
         for item in value.split(',') {
             let item = item.trim_matches([' ', '\t']);
-            if item.is_empty() || !item.bytes().all(is_http_token_byte) {
+            // Empty list elements are skipped (RFC 9110 section 5.6.1): an
+            // empty header or a stray comma is not a malformed list.
+            if item.is_empty() {
+                continue;
+            }
+            if !item.bytes().all(is_http_token_byte) {
                 return None;
             }
             items.push(item);
@@ -4771,13 +4776,80 @@ async fn op_fetch_url(
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
+    // "POST https://host/path": no query string, which can carry tokens.
+    let label = format!("{} {}", method, request_log_target(&url));
     let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
         destination, cancel.clone(), file_body);
-    match cancel {
-        Some(cancel) => future.or_cancel(cancel).await
-            .map_err(|_| deno_error::JsErrorBox::generic("Fetch was cancelled"))?,
+    let result = match cancel {
+        Some(cancel) => match future.or_cancel(cancel).await {
+            Ok(result) => result,
+            // The page aborted its own request; that is not a failure.
+            Err(_) => return Err(deno_error::JsErrorBox::generic("Fetch was cancelled")),
+        },
         None => future.await,
+    };
+    log_request_failure(&label, &result);
+    result
+}
+
+/// Origin and path of a request URL, for logs.
+fn request_log_target(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(parsed) if parsed.scheme() == "http" || parsed.scheme() == "https" => {
+            format!("{}{}", parsed.origin().ascii_serialization(), parsed.path())
+        }
+        Ok(parsed) => format!("{}:", parsed.scheme()),
+        Err(_) => "(unparsable URL)".to_string(),
     }
+}
+
+/// One WARN line when a request made by page script ends in a network error
+/// (the page sees status 0), saying why: a refused preflight, a header the
+/// preflight did not allow, a transport or TLS error, a timeout, a blocked
+/// URL. Sites report these only as "network error".
+fn log_request_failure(label: &str, result: &Result<String, deno_error::JsErrorBox>) {
+    match result {
+        Err(error) => tracing::warn!(target: "obscura::net", "page request failed: {label}: {}",
+            without_url_queries(&error.to_string())),
+        Ok(raw) if raw.contains("\"blocked\":true") || raw.contains("\"corsBlocked\":true") => {
+            let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+            let cause = parsed.get("corsError").or_else(|| parsed.get("error"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("blocked by a URL pattern or the tracker list");
+            tracing::warn!(target: "obscura::net", "page request failed: {label}: {}", without_url_queries(cause));
+        }
+        Ok(_) => {}
+    }
+}
+
+/// Drops the query string and fragment of every URL in an error message:
+/// transport errors quote the full request URL, and a query can carry tokens.
+fn without_url_queries(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_url = false;
+    let mut skipping = false;
+    for (index, ch) in text.char_indices() {
+        let ends_url = ch.is_whitespace() || matches!(ch, ')' | '(' | '\'' | '"' | '<' | '>' | ',');
+        if ends_url {
+            in_url = false;
+            skipping = false;
+        } else if !in_url && text[index..].starts_with("://") {
+            in_url = true;
+        } else if in_url && matches!(ch, '?' | '#') {
+            skipping = true;
+        }
+        if !skipping {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// A WARN line from the page side: a request that got its response headers
+/// and then failed (the body could not be read, or handling it threw).
+#[op2(fast)]
+fn op_request_failure_note(#[string] note: &str) {
+    tracing::warn!(target: "obscura::net", "page request failed: {}", without_url_queries(note));
 }
 
 #[derive(serde::Deserialize)]
@@ -5160,27 +5232,74 @@ async fn fetch_url_inner(
                 unsafe_header_names.join(","),
             );
         }
-        let preflight = preflight_request.send().await.map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
-            })?;
+        // In stealth mode the preflight must leave through the same transport
+        // as the request it precedes: a preflight with another TLS and header
+        // fingerprint than every other request of the page is a tell, and it
+        // would also miss the page's connection to that host.
+        #[cfg(feature = "stealth")]
+        let stealth_preflight = {
+            let stealth = {
+                let st = state.borrow();
+                let gs = st.borrow::<SharedState>().borrow();
+                gs.stealth_client.clone()
+            };
+            match (stealth, url::Url::parse(&url)) {
+                (Some(stealth), Ok(parsed)) => {
+                    let mut headers = HashMap::new();
+                    headers.insert("origin".to_string(), page_origin.clone());
+                    headers.insert("access-control-request-method".to_string(), method.clone());
+                    if !unsafe_header_names.is_empty() {
+                        headers.insert("access-control-request-headers".to_string(), unsafe_header_names.join(","));
+                    }
+                    let document_url = script_document_url(&state, &page_origin);
+                    let response = stealth.send_single_upload_with_context(
+                        "OPTIONS", &parsed, &headers, obscura_net::UploadBody::Bytes(&[]),
+                        None, false, 64 * 1024,
+                        Some(obscura_net::ScriptRequest { mode: "cors", document: document_url.as_ref(), redirect_tainted: false }),
+                    ).await.map_err(|e| deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e)))?;
+                    let mut map = reqwest::header::HeaderMap::new();
+                    for (name, value) in &response.headers {
+                        if let (Ok(name), Ok(value)) = (
+                            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                            reqwest::header::HeaderValue::from_str(value),
+                        ) {
+                            map.insert(name, value);
+                        }
+                    }
+                    // The body of a preflight response is not used.
+                    drop(response.body);
+                    Some((response.status, map))
+                }
+                _ => None,
+            }
+        };
+        #[cfg(not(feature = "stealth"))]
+        let stealth_preflight: Option<(u16, reqwest::header::HeaderMap)> = None;
+        let (preflight_status, preflight_headers) = match stealth_preflight {
+            Some(result) => result,
+            None => {
+                let preflight = preflight_request.send().await.map_err(|e| {
+                    deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                })?;
+                (preflight.status().as_u16(), preflight.headers().clone())
+            }
+        };
 
         // Fetch spec: the preflight response's status must be an ok status
         // before its CORS headers are consulted (#973).
-        if !preflight.status().is_success() {
+        if !(200..300).contains(&preflight_status) {
             return Err(deno_error::JsErrorBox::generic(format!(
                 "CORS preflight returned HTTP {}",
-                preflight.status()
+                preflight_status
             )));
         }
 
-        let allowed_origin = preflight
-            .headers()
+        let allowed_origin = preflight_headers
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        let allow_credentials = preflight
-            .headers()
+        let allow_credentials = preflight_headers
             .get("access-control-allow-credentials")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
@@ -5192,14 +5311,14 @@ async fn fetch_url_inner(
         }
 
         let allowed_methods =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-methods")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-methods")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Methods value",
             )
         })?;
         let allowed_headers =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-headers")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-headers")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Headers value",
@@ -5568,6 +5687,19 @@ fn fetch_response(
     }
 }
 
+/// The URL of the document a scripted request comes from, for its Referer and
+/// fetch metadata: the page's document when it has the request's origin (the
+/// usual case), otherwise just that origin (a frame of another origin).
+#[cfg(feature = "stealth")]
+fn script_document_url(state: &Rc<RefCell<OpState>>, page_origin: &str) -> Option<url::Url> {
+    let page_url = state.borrow().borrow::<SharedState>().borrow().url.clone();
+    let page_url = url::Url::parse(&page_url).ok();
+    match page_url {
+        Some(url) if url.origin().ascii_serialization() == page_origin => Some(url),
+        _ => url::Url::parse(page_origin).ok(),
+    }
+}
+
 /// Stealth-mode scripted fetch()/XHR: mirrors op_fetch_url's redirect, SSRF,
 /// and CORS semantics but sends every hop through the wreq stealth client so
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
@@ -5600,6 +5732,7 @@ async fn stealth_fetch_all(
     let mut current_file = file_body.map(|file| obscura_net::FileUpload {
         path: file.path, offset: file.offset, length: file.length, sent: file.sent,
     });
+    let document_url = script_document_url(&state, &page_origin);
     // Applied per hop; credential headers are dropped on a cross-origin
     // redirect and body headers on a GET downgrade (#967).
     let mut current_headers = custom_headers.clone();
@@ -5654,6 +5787,11 @@ async fn stealth_fetch_all(
                 cookie_context,
                 credentials_allowed,
                 fetch_max_body_bytes().min(64 * 1024 * 1024),
+                Some(obscura_net::ScriptRequest {
+                    mode: &mode,
+                    document: document_url.as_ref(),
+                    redirect_tainted: crossed_origin && !current_is_cross_origin,
+                }),
             )
             .await
             .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?;
@@ -9784,6 +9922,7 @@ pub fn build_extension() -> Extension {
         op_register_document_realm(),
         op_post_frame_message(),
         op_file_blob_read(),
+        op_request_failure_note(),
         op_upload_progress(),
         op_window_open(),
         op_window_peer(),

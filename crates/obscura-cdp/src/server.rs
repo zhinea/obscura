@@ -1886,11 +1886,19 @@ fn take_live_pending_navigation(
     // With several live pages, a pending navigation may belong to any of them,
     // not just the first live page — scan until one yields a navigation (#872).
     for page in ctx.pages.iter().filter(|page| page.has_js()) {
+        // The navigation's events go to one session of the page. Prefer one a
+        // client attached itself (`{page}-session-{n}`) over the session the
+        // server keeps for every page: a client that attached to a popup
+        // listens on its own session and would otherwise never learn that
+        // the popup navigated. Lowest id for a stable choice.
+        let managed = format!("{}-session", page.id);
         let Some(session_id) = ctx
             .sessions
             .iter()
-            .find(|(_, page_id)| *page_id == &page.id)
-            .map(|(session_id, _)| session_id.clone())
+            .filter(|(_, page_id)| *page_id == &page.id)
+            .map(|(session_id, _)| session_id)
+            .min_by_key(|session_id| (**session_id == managed, (*session_id).clone()))
+            .cloned()
         else {
             continue;
         };
@@ -1937,6 +1945,26 @@ async fn pump_and_forward_screencast_frames(
     let _ = ctx;
 
     forward_pending_events(ctx, reply_tx);
+}
+
+/// Whether a command that arrives while page `navigating` loads can be
+/// answered right away: it is addressed, by session, to another page that is
+/// present, and it neither starts a navigation of its own nor changes which
+/// pages exist.
+fn serves_other_page_during_navigation(request: &CdpRequest, ctx: &CdpContext, navigating: &str) -> bool {
+    let Some(page_id) = request.session_id.as_ref().and_then(|session| ctx.sessions.get(session)) else {
+        return false;
+    };
+    if page_id == navigating || ctx.get_page(page_id).is_none() {
+        return false;
+    }
+    if is_navigate_method(request) || capture_needs_interception_pump(request, ctx) {
+        return false;
+    }
+    let domain = request.method.split('.').next().unwrap_or("");
+    !matches!(domain, "Target" | "Browser" | "Fetch")
+        && !matches!(request.method.as_str(),
+            "Page.close" | "Page.navigateToHistoryEntry" | "Page.stopLoading" | "Page.handleJavaScriptDialog")
 }
 
 // Whether a raw CDP frame is a navigate/reload call, and so should take
@@ -2206,15 +2234,20 @@ async fn process_with_interception(
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     let mut cancel_tx = Some(cancel_tx);
     let (nav_done_tx, mut nav_done_rx) = mpsc::channel::<(obscura_browser::Page, Result<(), String>, bool)>(1);
-    let nav_v8_lock = ctx.v8_lock.clone();
+    // The navigating page is out of `ctx.pages` until its task hands it back.
+    ctx.navigating.insert(page_id.clone());
 
     tokio::task::spawn_local(async move {
-        // Issue #19: serialize this connection's V8 work across its pages. This
-        // nav task runs while the connection's processor keeps pumping other CDP
-        // messages via `dispatch` (which takes the same per-connection lock), so
-        // both sides coordinate on one page's isolate at a time on this thread.
-        // The lock is per-connection, so other connections are unaffected (#430).
-        let _v8_guard = nav_v8_lock.lock_owned().await;
+        // This task does not hold the connection's V8 lock. A navigation spends
+        // nearly all of its time waiting on the network, and holding the lock
+        // for that long froze every other page of the connection: no timers,
+        // no answers to its commands, for as long as the slowest resource of
+        // the loading document took (a popup that hung on one script stalled
+        // its opener for the full 30 s navigation timeout). Isolates are only
+        // ever entered transiently, between awaits (#756), and this task and
+        // the processor run on one thread, so work on another page can only
+        // happen while this task is parked at an await with no isolate entered,
+        // the same way `pump_page_event_loops` interleaves several pages.
         // Preloads (addBinding shims, addScriptToEvaluateOnNewDocument sources)
         // must run BEFORE the page's own scripts (CDP contract). Hand them
         // to the page so navigate_single can inject them at the right point.
@@ -2232,7 +2265,6 @@ async fn process_with_interception(
                 e.to_string(), page.navigation_was_blocked())), false),
             _ = cancel_rx => (Err("net::ERR_ABORTED".into()), true),
         };
-        drop(_v8_guard);
         let _ = nav_done_tx.send((page, result, cancelled)).await;
     });
 
@@ -2261,6 +2293,10 @@ async fn process_with_interception(
     // outer `cdp_processor` loop processes them after this nav fully
     // completes (and its JsRuntime is no longer in flight on the
     // LocalSet).
+    // The other pages of this connection stay alive while this one loads:
+    // their event loops are pumped and commands addressed to them are served.
+    let mut other_idle_pages = HashSet::new();
+    let mut other_pump_armed = ctx.pages.iter().any(|page| page.has_js());
     loop {
         let has_irx = intercept_rx.is_some();
 
@@ -2270,6 +2306,23 @@ async fn process_with_interception(
                 navigate_result = result;
                 cancelled = was_cancelled;
                 break;
+            }
+            pump_result = pump_live_page_event_loop(ctx, &mut other_idle_pages), if other_pump_armed => {
+                other_pump_armed = match pump_result {
+                    Ok(reached_idle) => !reached_idle,
+                    Err(error) => {
+                        tracing::warn!("autonomous page task failed during a navigation: {error}");
+                        false
+                    }
+                };
+                service_live_page_render_resources(ctx);
+                sync_live_page_background_events(ctx);
+                dispatch::drain_runtime_events(ctx);
+                dispatch::drain_binding_calls(ctx);
+                dispatch::drain_frame_events(ctx);
+                forward_pending_events(ctx, Some(reply_tx));
+                // Let the navigation task and the network run.
+                tokio::task::yield_now().await;
             }
             Some(intercepted) = async {
                 if let Some(ref mut irx) = intercept_rx {
@@ -2346,11 +2399,20 @@ async fn process_with_interception(
                             // this side; the actual V8 work happens back on
                             // the nav task's thread.
                             handle_fetch_resolution(&msg.text, &msg.reply_tx, intercepted_paused);
+                        } else if serde_json::from_str::<CdpRequest>(&msg.text).ok()
+                            .is_some_and(|command| serves_other_page_during_navigation(&command, ctx, &page_id))
+                        {
+                            // A command for another page: answer it now. Only
+                            // what concerns the navigating page (it is not in
+                            // `ctx.pages`), the browser or the target list has
+                            // to wait for the navigation.
+                            process_cdp_message(&msg.text, ctx, &msg.reply_tx).await;
+                            other_idle_pages.clear();
+                            other_pump_armed = ctx.pages.iter().any(|page| page.has_js());
                         } else {
-                            // UNSAFE during nav: would route through dispatch,
-                            // which can `suspend_js` other pages and trip the
-                            // V8 invariant. Defer until nav completes —
-                            // pushed to the outer `cdp_processor` queue so
+                            // Concerns the navigating page or the set of
+                            // pages: defer until the navigation completes.
+                            // Pushed to the outer `cdp_processor` queue so
                             // it's processed sequentially with no nav task
                             // in flight.
                             if deferred.len() >= MAX_DEFERRED_MESSAGES {
@@ -2381,6 +2443,7 @@ async fn process_with_interception(
     // (it drains `deferred` before pulling the next message off `rx`).
 
     let mut page = page_back.expect("navigation task should return the page");
+    ctx.navigating.remove(&page.id);
     if fetch_changed_pages.remove(&page.id) { ctx.fetch_intercept.sync_page(&mut page); }
     for page_id in fetch_changed_pages {
         if let Some(idle_page) = ctx.pages.iter_mut().find(|page| page.id == page_id) {

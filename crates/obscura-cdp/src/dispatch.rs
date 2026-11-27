@@ -90,6 +90,9 @@ pub struct CdpContext {
     /// Browser-level Target.setAutoAttach: `Some(session)` names where
     /// attachedToTarget goes (`None` inside is the connection itself).
     pub(crate) browser_auto_attach: Option<Option<String>>,
+    /// Pages whose navigation is in flight: each is held by its navigation
+    /// task and absent from `pages` until the task hands it back.
+    pub(crate) navigating: HashSet<String>,
     pub preload_scripts: Vec<(String, String)>, // (identifier, source)
     pub(crate) preload_script_pages: HashMap<String, String>,
     pub preload_counter: u32,
@@ -214,6 +217,7 @@ impl CdpContext {
             window_relations: Vec::new(),
             discover_sessions: HashSet::new(),
             browser_auto_attach: None,
+            navigating: HashSet::new(),
             preload_scripts: Vec::new(),
             preload_script_pages: HashMap::new(),
             binding_sessions: HashMap::new(),

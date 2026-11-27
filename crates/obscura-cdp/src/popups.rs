@@ -224,6 +224,11 @@ fn refresh_relations(ctx: &mut CdpContext) {
 /// work (a message to handle, a navigation to perform), so the caller keeps
 /// the event loops running.
 pub(crate) fn sync_window_links(ctx: &mut CdpContext) -> bool {
+    // A page that is navigating is not in `ctx.pages`; routing now would take
+    // it for closed. Its traffic stays queued until it is back.
+    if !ctx.navigating.is_empty() {
+        return false;
+    }
     let mut drained = Vec::new();
     for page in &ctx.pages {
         let Ok(mut links) = page.window_links().lock() else { continue };
